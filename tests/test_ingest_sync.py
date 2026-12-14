@@ -491,6 +491,9 @@ def test_case_only_rename_replaces_the_old_document(tree: Path) -> None:
     engine.close()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows collapses `..` before following a symlink"
+)
 def test_symlink_then_dotdot_and_symlink_loops(tmp_path: Path) -> None:
     _write(tmp_path, {"real/sub/a.md": "에이", "real/b.md": "비", "docs/c.md": "씨"})
     _symlink(tmp_path / "docs" / "link", tmp_path / "real" / "sub")

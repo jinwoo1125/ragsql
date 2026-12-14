@@ -42,6 +42,8 @@ _SAMPLE_FILES = (
 def _create_tree(root: Path, files: tuple[str, ...] | list[str]) -> set[str]:
     sources: set[str] = set()
     for rel in files:
+        if sys.platform == "win32" and any(ch in rel for ch in '*?"<>|'):
+            continue  # not a valid Windows file name
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("x", encoding="utf-8")
@@ -199,6 +201,11 @@ def test_relative_pattern_normalizes_like_the_ingest_glob(tmp_path: Path) -> Non
 def test_relative_pattern_refuses_what_it_cannot_judge(tmp_path: Path, pattern: str) -> None:
     root = tmp_path.resolve()
     _create_tree(root, ("docs/a.md", "docs/sub/b.md", "top.md"))
+    if sys.platform == "win32" and pattern in ("missing/../*.md", "top.md/../*.md"):
+        # Windows collapses `..` before touching the disk, so glob finds top.md here.
+        assert _glob_matches(root, pattern) == {"top.md"}
+        assert relative_pattern(pattern, root) == "*.md"
+        return
     assert relative_pattern(pattern, root) is None
 
 
