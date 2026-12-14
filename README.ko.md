@@ -17,10 +17,10 @@
 
 **RAGSQL**은 선언형 SQL과 규칙 기반 쿼리 옵티마이저를 로컬 RAG 워크플로에 가져옵니다.
 
-- **RAG를 위한 하나의 선언형 언어**: 문서 적재(`INGEST`), 하이브리드 검색(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), 리랭킹(`RERANK TOP K`), LLM 생성(`ASK ... WITH CITATIONS`), 프로파일링(`EXPLAIN ANALYZE`)을 깔끔한 SQL 문법으로 표현합니다.
+- **RAG를 위한 하나의 선언형 언어**: 문서 적재와 동기화(`INGEST ... SYNC`), 메타데이터 필터(`IS NULL`, `LIKE`, `NOT` 등), 하이브리드 검색(`SIMILAR TO`, `KEYWORD MATCH`, 가중합 또는 RRF 결합의 `HYBRID MATCH`), 리랭킹(`RERANK TOP K`), 컨텍스트 확장(`EXPAND WINDOW`), 삭제(`DELETE FROM`), LLM 생성(`ASK ... WITH CITATIONS`), 프로파일링(`EXPLAIN ANALYZE`)을 깔끔한 SQL 문법으로 표현합니다. [SQL 한눈에 보기](#sql-한눈에-보기)를 참고하세요.
 - **내장 규칙 기반 쿼리 옵티마이저 (`optimize=True/False`)**:
   1. **메타데이터 Pre-Filter Pushdown**: 벡터/BM25 점수 계산 *전에* 메타데이터 필터를 DuckDB로 내려보냅니다(`prefilter` vs `postfilter`). 두 모드는 같은 행과 점수를 반환하며, 필터가 실행되는 위치만 다릅니다.
-  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
+  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DELETE` / `DROP` 시 자동으로 무효화됩니다.
   3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
   4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
 - **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
@@ -126,6 +126,42 @@ for c in result.citations:
 dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
 ```
+
+### SQL 한눈에 보기
+
+```sql
+-- 파일 적재. 다시 적재한 파일은 청크가 교체되고, SYNC를 붙이면 이 패턴에서
+-- 디스크에서 지워진 파일의 청크도 정리합니다.
+INGEST FROM 'examples/sample_docs/*.md' INTO kb
+  CHUNK BY (size = 300, overlap = 40)
+  WITH METADATA (category = 'policy', year = 2026)
+  SYNC;
+
+-- 메타데이터 필터 + 검색 연산자 하나, 이어서 리랭크와 컨텍스트 확장.
+SELECT chunk_id, source, SCORE() AS score
+FROM kb
+WHERE year >= 2025
+  AND source NOT LIKE '%security%'
+  AND (owner IS NULL OR NOT category IN ('legacy'))
+  AND content HYBRID MATCH '연차 이월 최대 일수' (fusion = 'rrf')
+LIMIT 10
+RERANK TOP 2
+EXPAND WINDOW 1;
+
+-- 메타데이터로 청크 삭제 (여기에는 검색 연산자를 쓸 수 없습니다).
+DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
+```
+
+| 기능 | 문법 | 설명 |
+| :--- | :--- | :--- |
+| 메타데이터 필터 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN (...)`, `IS [NOT] NULL`, `[NOT] LIKE`, `AND` / `OR` / `NOT`, `( )` | 키가 없으면 `IS NULL`을 뺀 모든 필터가 거짓입니다. `LIKE`는 대소문자를 구분하고 문자열 값에만 적용됩니다: `%`는 0개 이상의 문자, `_`는 한 문자, `\`는 이스케이프. `NOT (k = 'x')`는 `k`가 없는 청크도 포함하지만 `k != 'x'`는 포함하지 않습니다. |
+| 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
+| 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
+| 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
+| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
+| 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
+
+전체 문법과 의미는 [`docs/spec.md`](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md)에 있습니다.
 
 ### OpenAI 또는 로컬 Ollama 연결
 
@@ -300,7 +336,7 @@ Total Time: 1.117 ms
 
 `Backend SQL`에는 첫 번째 문장만 표시됩니다. `KEYWORD MATCH` / `HYBRID MATCH`는 `chunk_id`, 코사인 점수, 토큰 수만 스캔해 Python에서 점수를 매긴 뒤, 상위 결과의 전체 행(본문, 메타데이터)만 따로 가져옵니다(지연 구체화, #44).
 
-`EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `ORDER BY` → `SELECT`입니다.
+`EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`입니다.
 
 ```bash
 uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXPLAIN SELECT chunk_id, source FROM company_docs WHERE content KEYWORD MATCH '재택근무' ORDER BY source ASC LIMIT 3 RERANK TOP 2;"

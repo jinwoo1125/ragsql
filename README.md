@@ -17,10 +17,10 @@ Relational databases are fast and easy to reason about because developers declar
 
 **RAGSQL** brings declarative SQL and a rule-based query optimizer to local RAG workflows:
 
-- **One Declarative Language for RAG**: Express document ingestion (`INGEST`), hybrid retrieval (`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), reranking (`RERANK TOP K`), LLM generation (`ASK ... WITH CITATIONS`), and profiling (`EXPLAIN ANALYZE`) in clean SQL syntax.
+- **One Declarative Language for RAG**: Express document ingestion and sync (`INGEST ... SYNC`), metadata filters (`IS NULL`, `LIKE`, `NOT`, ...), hybrid retrieval (`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH` with weighted or RRF fusion), reranking (`RERANK TOP K`), context expansion (`EXPAND WINDOW`), deletion (`DELETE FROM`), LLM generation (`ASK ... WITH CITATIONS`), and profiling (`EXPLAIN ANALYZE`) in clean SQL syntax. See [SQL at a Glance](#sql-at-a-glance).
 - **Built-in Rule-Based Query Optimizer (`optimize=True/False`)**:
   1. **Metadata Pre-Filter Pushdown**: pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`). Both modes return identical rows and scores; only where the filter runs differs.
-  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
+  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DELETE` / `DROP`.
   3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
   4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
@@ -126,6 +126,42 @@ Output (the sample documents are Korean; the Mock LLM echoes the top context chu
 dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
 ```
+
+### SQL at a Glance
+
+```sql
+-- Load files. Re-ingesting a file replaces its chunks; SYNC also removes the
+-- chunks of files under this pattern that were deleted from disk.
+INGEST FROM 'examples/sample_docs/*.md' INTO kb
+  CHUNK BY (size = 300, overlap = 40)
+  WITH METADATA (category = 'policy', year = 2026)
+  SYNC;
+
+-- Metadata filters + one search predicate, then rerank and widen the context.
+SELECT chunk_id, source, SCORE() AS score
+FROM kb
+WHERE year >= 2025
+  AND source NOT LIKE '%security%'
+  AND (owner IS NULL OR NOT category IN ('legacy'))
+  AND content HYBRID MATCH '연차 이월 최대 일수' (fusion = 'rrf')
+LIMIT 10
+RERANK TOP 2
+EXPAND WINDOW 1;
+
+-- Remove chunks by metadata (search predicates are not allowed here).
+DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
+```
+
+| Feature | Syntax | Notes |
+| :--- | :--- | :--- |
+| Metadata filters | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN (...)`, `IS [NOT] NULL`, `[NOT] LIKE`, `AND` / `OR` / `NOT`, `( )` | A missing key makes every filter false except `IS NULL`. `LIKE` is case-sensitive and matches strings only: `%` any run, `_` one character, `\` escapes. `NOT (k = 'x')` also keeps chunks without `k`; `k != 'x'` does not. |
+| Search | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | One search predicate per `SELECT`, combined with filters by `AND`. `fusion = 'rrf'` (Reciprocal Rank Fusion) uses ranks instead of min-max-normalized scores, so it ignores score scale. |
+| Neighbouring chunks | `EXPAND WINDOW <n>` | After `RERANK`, each hit's content is widened with up to `n` chunks before and after it in the same document. Hits whose windows overlap or touch merge into one, keeping the best rank and score. |
+| Delete chunks | `DELETE FROM <collection> [WHERE <filters>]` | Without `WHERE`, every chunk is deleted but the collection stays. Chunks and their BM25 index go in one transaction. |
+| Prune deleted files | `INGEST ... SYNC` | Only documents under the same pattern whose files are gone. If the pattern now matches no file, it is still an error, so a typo or an unmounted disk cannot empty a collection. `EXPLAIN INGEST ... SYNC` previews what would be removed. |
+| Other | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
+
+The full grammar and semantics are in [`docs/spec.md`](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md) (Korean).
 
 ### Connecting OpenAI or Local Ollama
 
@@ -300,7 +336,7 @@ Total Time: 1.117 ms
 
 `Backend SQL` shows the first statement only. `KEYWORD MATCH` / `HYBRID MATCH` scan just `chunk_id`, the cosine score and the token count, score in Python, and then fetch the full rows (content, metadata) of the winners alone (late materialization, #44).
 
-Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `ORDER BY` → `SELECT`:
+Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`:
 
 ```bash
 uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXPLAIN SELECT chunk_id, source FROM company_docs WHERE content KEYWORD MATCH '재택근무' ORDER BY source ASC LIMIT 3 RERANK TOP 2;"
