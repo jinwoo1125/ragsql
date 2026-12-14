@@ -50,6 +50,7 @@ class IngestPlan:
     chunk_overlap: int
     embed_model: str | None = None
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
+    sync: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         chunk_overlap=overlap,
         embed_model=stmt.embed_model,
         metadata=dict(stmt.metadata),
+        sync=stmt.sync,
     )
 
 

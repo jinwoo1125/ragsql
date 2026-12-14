@@ -117,6 +117,7 @@ class IngestStatement:
     chunk_options: dict[str, ScalarValue] = field(default_factory=dict)
     embed_model: str | None = None
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
+    sync: bool = False  # SYNC: prune documents under the pattern whose files are gone
 
 
 @dataclass(frozen=True)

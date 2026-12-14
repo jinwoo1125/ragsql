@@ -114,10 +114,13 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
     `truncate=False` (used by MCP) returns query rows as JSON with full, unshortened values.
     """
     if isinstance(result, IngestResult):
-        return (
+        text = (
             f"Ingested {result.chunks_inserted} chunk(s) from {result.files_loaded} file(s) "
             f"into '{result.collection}' (embed_model={result.embed_model})."
         )
+        if result.documents_pruned:
+            text += f" Pruned {result.documents_pruned} document(s) whose files were deleted."
+        return text
 
     if isinstance(result, CollectionsResult):
         rows = [(c.name, str(c.chunk_count)) for c in result.collections]
