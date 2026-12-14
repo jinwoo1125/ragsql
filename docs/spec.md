@@ -41,11 +41,29 @@ INGEST FROM '<path_or_glob>'
 INTO <collection>
 [CHUNK BY (size = <int>, overlap = <int>)]
 [EMBED USING '<model>']
-[WITH METADATA (<key> = <literal>, ...)];
+[WITH METADATA (<key> = <literal>, ...)]
+[SYNC];
 ```
 
 * 기본값: `size = 500`, `overlap = 50`, `model = 엔진 기본 임베딩 모델`
 * 지원 형식(확장자 기준): UTF-8 텍스트(`.md`, `.txt` 등), `.html`/`.htm`(보이는 텍스트만), `.jsonl`(레코드별 `"text"`/`"content"` 필드, 레코드 단위로 청킹), `.pdf`(`ragsql[pdf]` extra 필요), 소스코드(최상위 블록 단위 청킹)
+* 다시 적재한 문서는 이전 청크를 모두 교체한다. 비어 있게 된 파일도 이전 청크가 지워진다.
+
+#### `SYNC` — 디스크에서 지운 파일 정리
+`SYNC`를 붙이면, 이번 패턴에 해당하지만 디스크에서 사라진 문서의 청크와 BM25 포스팅을 적재와 **같은 트랜잭션**에서 지운다. 기본값은 정리하지 않음이다. 그래서 `INGEST FROM 'hr/*.md' INTO kb` 다음에 `INGEST FROM 'eng/*.md' INTO kb`를 실행해도 hr 문서는 그대로다.
+
+```sql
+INGEST FROM 'docs/**/*.md' INTO kb SYNC;
+EXPLAIN INGEST FROM 'docs/**/*.md' INTO kb SYNC;   -- 지울 문서 미리 보기 (아무것도 바꾸지 않음)
+```
+
+* 정리 대상: 컬렉션에 저장된 문서 중 `source`(루트 기준 상대 경로)가 패턴과 일치하고 이번에 찾은 파일에 없는 문서. 일치 여부는 `glob.glob(..., recursive=True)`와 같다. `*`·`?`·`[...]`는 한 단계 안에서만, `**`는 여러 단계와 일치하고, 끝의 `**`는 그 아래의 모든 파일과 일치한다. 와일드카드와 `**`는 `.`으로 시작하는 숨김 이름과 일치하지 않는다(구성요소가 `.`으로 시작하는 패턴은 예외). 패턴은 적재 때와 똑같이 루트에 붙여 해석하므로 `./docs/*.md`, `docs//*.md`, `../<루트 이름>/docs/*.md`, 루트 안을 가리키는 절대 경로도 같은 파일을 뜻한다. 와일드카드 앞의 고정 경로는 디스크에서 확인한다(`..`와 심볼릭 링크 디렉터리를 따라가며, 저장된 `source`도 실제 경로다).
+* 정리하지 않는 패턴: 와일드카드 뒤에 `..`가 오는 패턴(`docs/**/../*.md`)은 어떤 파일과 일치할지가 디스크의 디렉터리 구조에 달려 있어 저장된 `source`만으로 판단할 수 없으므로 정리하지 않는다. 루트 밖을 가리키는 패턴도 정리하지 않는다. 이때도 적재 자체는 평소대로 한다.
+* 지우기 직전에 각 문서의 파일이 디스크에 정말 없는지 다시 확인한다. `glob`은 읽을 수 없는 디렉터리(권한 없음 등)를 조용히 건너뛰므로, 패턴에 안 잡혔다는 것만으로는 삭제의 증거가 되지 않는다. 경로가 없을 때만 정리하고, 확인할 수 없으면(권한 오류 등) 남긴다. 대소문자만 바꾼 이름 변경(대소문자를 구분하지 않는 파일시스템)은 새 이름으로 다시 적재되므로 이전 이름의 문서를 정리한다.
+* 루트 밖 파일(`--allow-outside-root`로 적재)은 `source`에 파일 이름만 남으므로 정리하지 않는다. 루트 안 문서인지는 `doc_id`가 `source`의 해시와 같은지로 판별한다.
+* 패턴에 맞는 파일이 하나도 없으면 `SYNC`가 있어도 지금처럼 에러를 내고 아무것도 지우지 않는다. 오타나 분리된 외장 디스크 때문에 컬렉션이 통째로 비는 일을 막기 위해서다. 정말 전부 지우려면 `DELETE FROM kb WHERE source LIKE 'docs/%'`(3.6)를 쓴다.
+* `list_documents`가 없는 사용자 정의 백엔드에서 `SYNC`를 쓰면 `NotImplementedError`가 난다(`SYNC` 없는 적재는 그대로 동작한다).
+* 결과의 `documents_pruned`에 정리한 문서 수가 담긴다. `EXPLAIN`/`EXPLAIN ANALYZE`에는 `Prune` 단계(정리할 문서 수와 최대 10개의 `source`)가 나온다. 시맨틱 캐시는 다른 적재처럼 무효화된다.
 
 ### 3.2 `SELECT` — 필터링 · 검색 · 리랭킹
 메타데이터 필터링과 의미/키워드 검색, 리랭킹을 결합해 청크를 조회한다.
@@ -262,6 +280,7 @@ ingest_stmt: "INGEST" "FROM" STRING "INTO" IDENT
              chunk_clause?
              embed_clause?
              metadata_clause?
+             "SYNC"?
 
 chunk_clause: "CHUNK" "BY" "(" kv_list ")"
 embed_clause: "EMBED" "USING" STRING

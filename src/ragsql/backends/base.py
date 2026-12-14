@@ -146,6 +146,13 @@ class StorageBackend(Protocol):
 
     def collection_embed_model(self, collection: str) -> str | None: ...
 
+    def list_documents(self, collection: str) -> list[tuple[str, str]]:
+        """(doc_id, source) of every stored document; [] for a missing collection.
+
+        Only `INGEST ... SYNC` calls it, so backends without SYNC support may omit it.
+        """
+        ...
+
     def show_collections(self) -> list[CollectionInfo]: ...
 
     def drop_collection(self, collection: str) -> bool: ...

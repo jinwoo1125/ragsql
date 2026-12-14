@@ -199,6 +199,56 @@ def _load_pieces(path: Path, size: int, overlap: int) -> list[str]:
     return chunk_text(text, size=size, overlap=overlap)
 
 
+def doc_id_for(doc_key: str) -> str:
+    """A document's id: the hash of its root-relative path (full path outside the root)."""
+    return hashlib.sha256(doc_key.encode("utf-8")).hexdigest()[:12]
+
+
+def is_in_root_document(doc_id: str, source: str) -> bool:
+    """Whether a stored document was ingested from inside the root.
+
+    In-root documents hash their root-relative `source`; outside-root ones store only the
+    file name but hash the full path, so the two never agree for them.
+    """
+    return doc_id == doc_id_for(source)
+
+
+def matched_doc_ids(
+    pattern: str, *, base_dir: Path | None = None, allow_outside_root: bool = False
+) -> list[str]:
+    """The doc_ids of the files a pattern matches now, without reading them."""
+    return [doc_id for _, _, doc_id in _matched_files(pattern, base_dir, allow_outside_root)]
+
+
+def _matched_files(
+    pattern: str, base_dir: Path | None, allow_outside_root: bool
+) -> list[tuple[Path, str, str]]:
+    """(resolved path, stored source, doc_id) of every file the pattern matches, sorted."""
+    root = (base_dir or Path.cwd()).resolve()
+    search_pattern = pattern if Path(pattern).is_absolute() else str(root / pattern)
+    # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' never walks the filesystem.
+    if not allow_outside_root and not Path(os.path.normpath(search_pattern)).is_relative_to(root):
+        raise ValueError(f"Path {pattern!r} is outside the allowed root directory")
+    matched = sorted(p for p in glob.glob(search_pattern, recursive=True) if Path(p).is_file())
+    if not matched:
+        raise FileNotFoundError(f"No files matched pattern: {pattern!r}")
+    out = []
+    for raw_path in matched:
+        path = Path(raw_path).resolve()
+        if not allow_outside_root and not path.is_relative_to(root):
+            raise ValueError(f"Path {pattern!r} resolves outside the allowed root directory")
+        try:
+            display_source = path.relative_to(root).as_posix()
+            doc_key = display_source  # root-relative: unique, and stable if the root moves
+        except ValueError:
+            # Outside root only the file name is shown (no local absolute path is stored),
+            # but the id hashes the full path so a/readme.md and b/readme.md don't collide.
+            display_source = path.name
+            doc_key = path.as_posix()
+        out.append((path, display_source, doc_id_for(doc_key)))
+    return out
+
+
 def load_and_chunk(
     pattern: str,
     *,
@@ -240,35 +290,13 @@ def load_documents(
     Unless `allow_outside_root` is set, every file must resolve (symlinks included) inside
     `base_dir` (default: the working directory).
     """
-    root = (base_dir or Path.cwd()).resolve()
-    search_pattern = pattern if Path(pattern).is_absolute() else str(root / pattern)
-    # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' never walks the filesystem.
-    if not allow_outside_root and not Path(os.path.normpath(search_pattern)).is_relative_to(root):
-        raise ValueError(f"Path {pattern!r} is outside the allowed root directory")
-    matched = sorted(p for p in glob.glob(search_pattern, recursive=True) if Path(p).is_file())
-    if not matched:
-        raise FileNotFoundError(f"No files matched pattern: {pattern!r}")
-
     doc_ids: list[str] = []
     chunks: list[TextChunk] = []
-    for raw_path in matched:
-        path = Path(raw_path).resolve()
-        if not allow_outside_root and not path.is_relative_to(root):
-            raise ValueError(f"Path {pattern!r} resolves outside the allowed root directory")
+    for path, display_source, doc_id in _matched_files(pattern, base_dir, allow_outside_root):
         if path.stat().st_size > max_file_bytes:
             raise ValueError(
                 f"File {path.name!r} exceeds the {max_file_bytes}-byte ingest size limit"
             )
-        try:
-            display_source = path.relative_to(root).as_posix()
-            doc_key = display_source  # root-relative: unique, and stable if the root moves
-        except ValueError:
-            # Outside root only the file name is shown (no local absolute path is stored),
-            # but the id hashes the full path so a/readme.md and b/readme.md don't collide.
-            display_source = path.name
-            doc_key = path.as_posix()
-
-        doc_id = hashlib.sha256(doc_key.encode("utf-8")).hexdigest()[:12]
         doc_ids.append(doc_id)
         pieces = _load_pieces(path, size, overlap)
         for idx, piece in enumerate(pieces):

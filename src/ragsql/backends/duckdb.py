@@ -783,6 +783,16 @@ class DuckDBBackend:
         ).fetchone()
         return int(row[0]) if row and row[0] is not None else None
 
+    def list_documents(self, collection: str) -> list[tuple[str, str]]:
+        """(doc_id, source) of every document in the collection; [] if it does not exist."""
+        if not self._collection_exists(collection):
+            return []
+        rows = self._conn.execute(
+            f'SELECT DISTINCT doc_id, source FROM "{_table_name(collection)}" '
+            "ORDER BY source, doc_id"
+        ).fetchall()
+        return [(str(d), str(s)) for d, s in rows]
+
     def _collection_exists(self, collection: str) -> bool:
         _validate_ident(collection)
         row = self._conn.execute(

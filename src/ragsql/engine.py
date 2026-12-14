@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -13,7 +14,8 @@ from typing import Any, TypeAlias
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
-from ragsql.chunker import load_documents
+from ragsql.chunker import is_in_root_document, load_documents, matched_doc_ids
+from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
 from ragsql.planner import (
     AskPlan,
@@ -44,6 +46,7 @@ class IngestResult:
     files_loaded: int
     chunks_inserted: int
     embed_model: str
+    documents_pruned: int = 0  # INGEST ... SYNC: documents whose files were deleted
 
 
 @dataclass(frozen=True)
@@ -314,6 +317,20 @@ class Engine:
                 )
             )
 
+        pruned: list[tuple[str, str]] = []
+        if plan.sync:
+            t_prune = time.perf_counter()
+            pruned = self._sync_targets(plan, set(doc_ids))
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="Prune",
+                        detail=_prune_detail(plan, pruned),
+                        duration_ms=_elapsed_ms(t_prune),
+                        output_count=len(pruned),
+                    )
+                )
+
         t1 = time.perf_counter()
         # Omitted EMBED USING reuses the collection's model; a different one is rejected on upsert.
         model = plan.embed_model or self.backend.collection_embed_model(plan.collection)
@@ -346,10 +363,12 @@ class Engine:
         # A matched file that now yields no chunks still replaces its old chunks. The
         # keyword is only passed when needed, so StorageBackend implementations written
         # before it existed keep working for every other ingest.
+        # SYNC prunes the same way, so pruning and the upsert share one transaction.
         emptied = sorted(set(doc_ids) - {c.doc_id for c in text_chunks})
-        if emptied:
+        replaced = sorted(set(emptied) | {doc_id for doc_id, _ in pruned})
+        if replaced:
             inserted = self.backend.upsert_chunks(
-                plan.collection, records, embed_model=model, replace_doc_ids=emptied
+                plan.collection, records, embed_model=model, replace_doc_ids=replaced
             )
         else:
             inserted = self.backend.upsert_chunks(plan.collection, records, embed_model=model)
@@ -370,7 +389,33 @@ class Engine:
             files_loaded=len(doc_ids),
             chunks_inserted=inserted,
             embed_model=embed_model,
+            documents_pruned=len(pruned),
         )
+
+    def _sync_targets(self, plan: IngestPlan, found: set[str]) -> list[tuple[str, str]]:
+        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone.
+
+        Only documents ingested from inside the root qualify: outside-root ones keep just a
+        file name, which cannot be matched against a root-relative pattern reliably.
+        """
+        list_documents = getattr(self.backend, "list_documents", None)
+        if list_documents is None:
+            raise NotImplementedError(
+                f"{type(self.backend).__name__} does not support INGEST ... SYNC "
+                "(it has no list_documents method)"
+            )
+        root = (self.base_dir or Path.cwd()).resolve()
+        pattern = relative_pattern(plan.source, root)
+        if pattern is None:
+            return []
+        return [
+            (doc_id, source)
+            for doc_id, source in list_documents(plan.collection)
+            if doc_id not in found
+            and source_matches(pattern, source)
+            and is_in_root_document(doc_id, source)
+            and _confirmed_deleted(root, source)
+        ]
 
     def _execute_select(
         self,
@@ -688,6 +733,24 @@ class Engine:
 
         if not plan.analyze:
             planned_steps = _describe_planned_steps(inner)
+            if isinstance(inner, IngestPlan) and inner.sync:
+                # Preview what SYNC would prune: globbing only, nothing is read or written.
+                found = matched_doc_ids(
+                    inner.source,
+                    base_dir=self.base_dir,
+                    allow_outside_root=self.allow_outside_root,
+                )
+                pruned = self._sync_targets(inner, set(found))
+                planned_steps = [
+                    ExplainStep(
+                        name="Prune",
+                        detail=_prune_detail(inner, pruned),
+                        output_count=len(pruned),
+                    )
+                    if step.name == "Prune"
+                    else step
+                    for step in planned_steps
+                ]
             return ExplainResult(
                 analyze=False,
                 optimized=optimized,
@@ -832,6 +895,38 @@ def _project_hits(
     return tuple(col_names), tuple(rows_list)
 
 
+def _confirmed_deleted(root: Path, source: str) -> bool:
+    """Whether the file behind a stored source is really gone, so SYNC may prune it.
+
+    glob silently skips what it cannot read (e.g. a directory without permission), so not
+    being matched does not prove deletion. Only a missing path counts. A file that exists
+    under another case only (a rename on a case-insensitive file system) counts as gone,
+    since it is re-ingested under its new name; anything unreadable is kept.
+    """
+    path = root / source
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    try:
+        return path.name not in os.listdir(path.parent)
+    except OSError:
+        return False
+
+
+def _prune_detail(plan: IngestPlan, pruned: Sequence[tuple[str, str]], shown: int = 10) -> str:
+    """Prune step detail: the collection, the pattern and the sources SYNC removes."""
+    sources = [source for _, source in pruned]
+    detail = f"collection={plan.collection}, pattern={plan.source!r}, documents={len(sources)}"
+    if sources:
+        detail += ": " + ", ".join(sources[:shown])
+        if len(sources) > shown:
+            detail += f", ... (+{len(sources) - shown} more)"
+    return detail
+
+
 def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
     if isinstance(plan, ShowCollectionsPlan):
         return [ExplainStep(name="ShowCollections", detail="List registered collections")]
@@ -846,6 +941,7 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
                 detail=f"source={plan.source!r}, size={plan.chunk_size}, "
                 f"overlap={plan.chunk_overlap}",
             ),
+            *([ExplainStep(name="Prune", detail="")] if plan.sync else []),
             ExplainStep(name="EmbedChunks", detail=f"model={plan.embed_model or 'default'}"),
             ExplainStep(name="UpsertChunks", detail=f"collection={plan.collection}"),
         ]

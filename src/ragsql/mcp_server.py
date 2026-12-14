@@ -16,7 +16,7 @@ Execute one RAGSQL statement against the local RAG knowledge base and return the
 RAGSQL is SQL extended for retrieval-augmented generation. One statement per call:
 
 - INGEST FROM '<glob>' INTO <collection> [CHUNK BY (size = 500, overlap = 50)]
-  [WITH METADATA (key = 'value', ...)]
+  [WITH METADATA (key = 'value', ...)] [SYNC]
   Paths resolve against the server's working directory and must stay inside it
   (absolute paths, '..' and symlinks leading outside it are rejected).
   Formats: .md/.txt (and any UTF-8 text), .html, .jsonl (one record = "text"/"content" field),
@@ -41,6 +41,8 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
 - EXPLAIN [ANALYZE] <statement>   show the optimized plan and per-step timings
 - SHOW COLLECTIONS
 - DROP COLLECTION <collection>    permanently deletes the collection
+- INGEST ... SYNC also removes chunks of files under the same pattern that were deleted
+  from disk (other patterns' documents are untouched; 0 matching files is still an error)
 - DELETE FROM <collection> [WHERE <metadata filters>]
   deletes matching chunks (all chunks without WHERE; search predicates are not allowed)
 
