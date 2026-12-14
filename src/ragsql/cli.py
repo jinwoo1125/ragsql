@@ -17,6 +17,7 @@ from ragsql.backends import DuckDBBackend
 from ragsql.engine import (
     AskResult,
     CollectionsResult,
+    DeleteResult,
     DropResult,
     Engine,
     ExecutionResult,
@@ -126,6 +127,9 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
         if result.dropped:
             return f"Dropped collection '{result.collection}'."
         return f"Collection '{result.collection}' did not exist."
+
+    if isinstance(result, DeleteResult):
+        return f"Deleted {result.deleted_chunks} chunk(s) from '{result.collection}'."
 
     if isinstance(result, QueryResult):
         flags: list[str] = []

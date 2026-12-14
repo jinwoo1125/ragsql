@@ -17,6 +17,7 @@ from ragsql.chunker import load_documents
 from ragsql.parser import parse
 from ragsql.planner import (
     AskPlan,
+    DeletePlan,
     DropCollectionPlan,
     ExecutablePlan,
     ExplainPlan,
@@ -89,8 +90,14 @@ class ExplainStep:
     output_count: int | None = None
 
 
+@dataclass(frozen=True)
+class DeleteResult:
+    collection: str
+    deleted_chunks: int
+
+
 ExecutableResult: TypeAlias = (
-    IngestResult | QueryResult | AskResult | CollectionsResult | DropResult
+    IngestResult | QueryResult | AskResult | CollectionsResult | DropResult | DeleteResult
 )
 
 
@@ -252,6 +259,22 @@ class Engine:
                     )
                 )
             return DropResult(collection=plan.collection, dropped=dropped)
+
+        if isinstance(plan, DeletePlan):
+            t0 = time.perf_counter()
+            deleted = self.backend.delete_chunks(plan)
+            # Even 0 deletions: cached results never outlive a write to their collection.
+            self._cache.invalidate_collection(plan.collection)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="DeleteChunks",
+                        detail=_delete_detail(plan),
+                        duration_ms=_elapsed_ms(t0),
+                        output_count=deleted,
+                    )
+                )
+            return DeleteResult(collection=plan.collection, deleted_chunks=deleted)
 
         if isinstance(plan, IngestPlan):
             return self._execute_ingest(plan, trace=trace)
@@ -660,6 +683,8 @@ class Engine:
         elif isinstance(inner, AskPlan):
             applied_rules = inner.applied_rules
             backend_sql = self.backend.explain_sql(inner.context)
+        elif isinstance(inner, DeletePlan):
+            backend_sql = self.backend.explain_delete_sql(inner)
 
         if not plan.analyze:
             planned_steps = _describe_planned_steps(inner)
@@ -703,6 +728,11 @@ def _order_by_detail(plan: SelectPlan) -> str:
     expr = plan.order_by.expr
     name = "SCORE()" if isinstance(expr, ScoreExpr) else expr.name
     return f"{name} {plan.order_by.direction}"
+
+
+def _delete_detail(plan: DeletePlan) -> str:
+    scope = "all chunks" if plan.metadata_filter is None else "metadata filter"
+    return f"collection={plan.collection}, where={scope}"
 
 
 def _search_label(plan: SelectPlan) -> str:
@@ -807,6 +837,8 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         return [ExplainStep(name="ShowCollections", detail="List registered collections")]
     if isinstance(plan, DropCollectionPlan):
         return [ExplainStep(name="DropCollection", detail=f"collection={plan.collection}")]
+    if isinstance(plan, DeletePlan):
+        return [ExplainStep(name="DeleteChunks", detail=_delete_detail(plan))]
     if isinstance(plan, IngestPlan):
         return [
             ExplainStep(

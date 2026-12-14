@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from ragsql.ast import ColumnExpr, ScalarValue, ScoreExpr
-from ragsql.planner import SelectPlan
+from ragsql.planner import DeletePlan, SelectPlan
 
 
 @dataclass(frozen=True)
@@ -157,6 +157,12 @@ class StorageBackend(Protocol):
     ) -> list[SearchHit]: ...
 
     def explain_sql(self, plan: SelectPlan) -> str: ...
+
+    def delete_chunks(self, plan: DeletePlan) -> int:
+        """DELETE FROM: remove matching chunks (and any index data); return how many."""
+        ...
+
+    def explain_delete_sql(self, plan: DeletePlan) -> str: ...
 
     def expand_window(
         self, collection: str, hits: Sequence[SearchHit], window: int

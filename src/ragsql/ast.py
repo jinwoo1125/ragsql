@@ -44,6 +44,23 @@ class InPredicate:
 
 
 @dataclass(frozen=True)
+class NullPredicate:
+    """`col IS NULL` (negated: `IS NOT NULL`): the key is absent or holds JSON null."""
+
+    column: str
+    negated: bool = False
+
+
+@dataclass(frozen=True)
+class LikePredicate:
+    """`col LIKE pattern` (negated: `NOT LIKE`); only string values ever match either form."""
+
+    column: str
+    pattern: ScalarValue  # validated as a string by the planner
+    negated: bool = False
+
+
+@dataclass(frozen=True)
 class RagPredicate:
     column: str
     kind: Literal["similar", "keyword", "hybrid"]
@@ -57,7 +74,22 @@ class BoolExpr:
     operands: tuple[Predicate, ...]
 
 
-Predicate: TypeAlias = ComparisonPredicate | InPredicate | RagPredicate | BoolExpr
+@dataclass(frozen=True)
+class NotExpr:
+    """Unary NOT: two-valued logical negation (a row missing the key matches `NOT (k = v)`)."""
+
+    operand: Predicate
+
+
+Predicate: TypeAlias = (
+    ComparisonPredicate
+    | InPredicate
+    | NullPredicate
+    | LikePredicate
+    | RagPredicate
+    | BoolExpr
+    | NotExpr
+)
 
 
 # --- Clauses ---
@@ -116,12 +148,19 @@ class DropCollectionStatement:
     collection: str
 
 
+@dataclass(frozen=True)
+class DeleteStatement:
+    collection: str
+    where: Predicate | None = None
+
+
 ExecutableStatement: TypeAlias = (
     IngestStatement
     | SelectStatement
     | AskStatement
     | ShowCollectionsStatement
     | DropCollectionStatement
+    | DeleteStatement
 )
 
 

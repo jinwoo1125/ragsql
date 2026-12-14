@@ -11,9 +11,11 @@ executable_stmt: ingest_stmt
                | ask_stmt
                | show_collections_stmt
                | drop_collection_stmt
+               | delete_stmt
 
 show_collections_stmt: "SHOW"i "COLLECTIONS"i
 drop_collection_stmt: "DROP"i "COLLECTION"i IDENT
+delete_stmt: "DELETE"i "FROM"i IDENT where_clause?
 
 ingest_stmt: "INGEST"i "FROM"i STRING "INTO"i IDENT chunk_clause? embed_clause? metadata_clause?
 chunk_clause: "CHUNK"i "BY"i "(" kv_list ")"
@@ -32,7 +34,8 @@ proj_expr: IDENT "(" ")" -> score_or_func
 where_clause: "WHERE"i bool_expr
 bool_expr: bool_term ("OR"i bool_term)*
 bool_term: bool_factor ("AND"i bool_factor)*
-bool_factor: "(" bool_expr ")" -> paren_expr
+bool_factor: "NOT"i bool_factor -> not_expr
+           | "(" bool_expr ")" -> paren_expr
            | rag_predicate
            | comparison
 
@@ -40,8 +43,20 @@ rag_predicate: IDENT "SIMILAR"i "TO"i STRING -> similar_pred
              | IDENT "KEYWORD"i "MATCH"i STRING -> keyword_pred
              | IDENT "HYBRID"i "MATCH"i STRING ("(" kv_list ")")? -> hybrid_pred
 
-comparison: IDENT COMP_OP literal -> comp_pred
-          | IDENT "IN"i "(" literal_list ")" -> in_pred
+comparison: column COMP_OP literal -> comp_pred
+          | column "IN"i "(" literal_list ")" -> in_pred
+          | column "IS"i "NULL"i -> is_null_pred
+          | column "IS"i "NOT"i "NULL"i -> is_not_null_pred
+          // Any literal, so a non-string pattern reaches the planner and fails there.
+          | IDENT "LIKE"i literal -> like_pred
+          | IDENT "NOT"i "LIKE"i literal -> not_like_pred
+
+// A metadata key named `not` (any case) keeps working with =, IN and IS [NOT] NULL, where
+// the next token cannot start a negated filter. With [NOT] LIKE it would be ambiguous
+// (`not NOT LIKE 'x'`), so LIKE on such a key is a syntax error.
+column: IDENT
+      | not_column
+!not_column: "NOT"i  // `!` keeps the token: keys are case-sensitive (not, NOT, Not differ)
 
 COMP_OP: "<=" | ">=" | "!=" | "=" | "<" | ">"
 literal_list: literal ("," literal)*
