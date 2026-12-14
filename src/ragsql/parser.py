@@ -13,11 +13,15 @@ from ragsql.ast import (
     BoolExpr,
     ColumnExpr,
     ComparisonPredicate,
+    DeleteStatement,
     DropCollectionStatement,
     ExecutableStatement,
     ExplainStatement,
     IngestStatement,
     InPredicate,
+    LikePredicate,
+    NotExpr,
+    NullPredicate,
     OrderBy,
     Predicate,
     Projection,
@@ -96,6 +100,10 @@ class _AstTransformer(Transformer[Token, Any]):
 
     def drop_collection_stmt(self, items: list[Any]) -> DropCollectionStatement:
         return DropCollectionStatement(collection=str(items[0]))
+
+    def delete_stmt(self, items: list[Any]) -> DeleteStatement:
+        where = items[1][1] if len(items) == 2 else None
+        return DeleteStatement(collection=str(items[0]), where=where)
 
     # --- INGEST ---
 
@@ -178,6 +186,15 @@ class _AstTransformer(Transformer[Token, Any]):
     def paren_expr(self, items: list[Predicate]) -> Predicate:
         return items[0]
 
+    def column(self, items: list[Any]) -> str:
+        return str(items[0])
+
+    def not_column(self, items: list[Token]) -> str:
+        return str(items[0])  # as written
+
+    def not_expr(self, items: list[Predicate]) -> NotExpr:
+        return NotExpr(operand=items[0])
+
     def similar_pred(self, items: list[Any]) -> RagPredicate:
         return RagPredicate(
             column=str(items[0]),
@@ -213,6 +230,18 @@ class _AstTransformer(Transformer[Token, Any]):
 
     def in_pred(self, items: list[Any]) -> InPredicate:
         return InPredicate(column=str(items[0]), values=items[1])
+
+    def is_null_pred(self, items: list[Any]) -> NullPredicate:
+        return NullPredicate(column=str(items[0]))
+
+    def is_not_null_pred(self, items: list[Any]) -> NullPredicate:
+        return NullPredicate(column=str(items[0]), negated=True)
+
+    def like_pred(self, items: list[Any]) -> LikePredicate:
+        return LikePredicate(column=str(items[0]), pattern=items[1])
+
+    def not_like_pred(self, items: list[Any]) -> LikePredicate:
+        return LikePredicate(column=str(items[0]), pattern=items[1], negated=True)
 
     def asc_dir(self, _items: list[Any]) -> str:
         return "ASC"
@@ -338,7 +367,11 @@ def parse(sql: str) -> Statement:
             line=exc.line,
             column=exc.column,
         ) from exc
+    except RecursionError as exc:  # e.g. hundreds of nested parentheses or NOTs
+        raise ParseError("Query is nested too deeply.", line=1, column=1) from exc
     except VisitError as exc:
+        if isinstance(exc.orig_exc, RecursionError):
+            raise ParseError("Query is nested too deeply.", line=1, column=1) from exc
         if isinstance(exc.orig_exc, ParseError):
             raise exc.orig_exc from exc
         raise

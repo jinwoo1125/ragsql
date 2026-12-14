@@ -8,9 +8,12 @@ from typing import Literal, TypeAlias, cast
 from ragsql.ast import (
     AskStatement,
     BoolExpr,
+    DeleteStatement,
     DropCollectionStatement,
     ExplainStatement,
     IngestStatement,
+    LikePredicate,
+    NotExpr,
     OrderBy,
     Predicate,
     Projection,
@@ -91,8 +94,14 @@ class DropCollectionPlan:
     collection: str
 
 
+@dataclass(frozen=True)
+class DeletePlan:
+    collection: str
+    metadata_filter: Predicate | None = None  # None deletes every chunk
+
+
 ExecutablePlan: TypeAlias = (
-    IngestPlan | SelectPlan | AskPlan | ShowCollectionsPlan | DropCollectionPlan
+    IngestPlan | SelectPlan | AskPlan | ShowCollectionsPlan | DropCollectionPlan | DeletePlan
 )
 
 
@@ -125,6 +134,8 @@ def build_plan(stmt: Statement, *, optimize: bool = True) -> Plan:
             return ShowCollectionsPlan()
         case DropCollectionStatement():
             return DropCollectionPlan(collection=stmt.collection.lower())
+        case DeleteStatement():
+            return _plan_delete(stmt)
     raise PlanError(f"Unsupported statement: {type(stmt).__name__}")
 
 
@@ -220,6 +231,17 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
     )
 
 
+def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
+    if stmt.where is not None:
+        if _count_rag(stmt.where) > 0:
+            raise PlanError(
+                "DELETE supports metadata filters only; SIMILAR TO, KEYWORD MATCH and "
+                "HYBRID MATCH are not allowed in its WHERE"
+            )
+        _validate_filter(stmt.where)
+    return DeletePlan(collection=stmt.collection.lower(), metadata_filter=stmt.where)
+
+
 def _plan_ask(stmt: AskStatement, optimize: bool) -> AskPlan:
     context = _plan_select(stmt.context, optimize)
     rules = context.applied_rules
@@ -248,12 +270,15 @@ def _split_where(where: Predicate | None) -> tuple[Predicate | None, RagPredicat
     for pred in conjuncts:
         if isinstance(pred, RagPredicate):
             search = pred
+        elif isinstance(pred, NotExpr) and _count_rag(pred) > 0:
+            raise PlanError("A RAG search predicate cannot be negated with NOT")
         elif _count_rag(pred) > 0:
             raise PlanError(
                 "A RAG search predicate must be AND-combined with metadata filters; "
                 "OR-combining it is not supported"
             )
         else:
+            _validate_filter(pred)
             filters.append(pred)
 
     if search is not None and search.column != "content":
@@ -279,7 +304,21 @@ def _count_rag(pred: Predicate) -> int:
         return 1
     if isinstance(pred, BoolExpr):
         return sum(_count_rag(p) for p in pred.operands)
+    if isinstance(pred, NotExpr):
+        return _count_rag(pred.operand)
     return 0
+
+
+def _validate_filter(pred: Predicate) -> None:
+    """Reject metadata filters the backends cannot evaluate (a non-string LIKE pattern)."""
+    if isinstance(pred, LikePredicate) and not isinstance(pred.pattern, str):
+        op = "NOT LIKE" if pred.negated else "LIKE"
+        raise PlanError(f"{op} pattern must be a string, got {pred.pattern!r}")
+    if isinstance(pred, BoolExpr):
+        for operand in pred.operands:
+            _validate_filter(operand)
+    if isinstance(pred, NotExpr):
+        _validate_filter(pred.operand)
 
 
 def _hybrid_options(

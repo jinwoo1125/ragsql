@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import heapq
 import json
 import math
@@ -18,6 +19,9 @@ from ragsql.ast import (
     BoolExpr,
     ComparisonPredicate,
     InPredicate,
+    LikePredicate,
+    NotExpr,
+    NullPredicate,
     Predicate,
 )
 from ragsql.backends.base import (
@@ -28,7 +32,7 @@ from ragsql.backends.base import (
     merge_windows,
     order_hits,
 )
-from ragsql.planner import SelectPlan
+from ragsql.planner import DeletePlan, SelectPlan
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
@@ -41,6 +45,10 @@ _BM25_INDEX_VERSION = 1
 # With this few candidates, re-tokenizing them is cheaper than a postings lookup (whose
 # cost follows how common the query terms are in the whole collection).
 _BM25_POSTINGS_MIN_CANDIDATES = 200
+_POSTINGS_DDL = (
+    'CREATE TABLE IF NOT EXISTS "{table}" (chunk_id VARCHAR NOT NULL, doc_id VARCHAR NOT NULL, '
+    "term VARCHAR NOT NULL, tf INTEGER NOT NULL)"
+)
 # Columns of a full row, in the order _row_to_hit expects.
 _FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
@@ -267,23 +275,217 @@ def _in_as_or(pred: InPredicate) -> BoolExpr:
     )
 
 
+# LIKE pattern tokens: a 1-character str is a literal, these two are the wildcards.
+_LIKE_ANY_ONE = object()  # `_`
+_LIKE_ANY_RUN = object()  # `%`
+_LikeToken = str | object
+
+
+@functools.lru_cache(maxsize=256)
+def _like_tokens(pattern: str) -> tuple[_LikeToken, ...]:
+    """Parse a LIKE pattern once, for both the SQL and the Python matcher.
+
+    `%` is any run of characters (newlines included), `_` exactly one character (code
+    point), a backslash makes the next character literal, and a trailing backslash is a
+    literal backslash. Runs of `%` collapse into one.
+    """
+    tokens: list[_LikeToken] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            tokens.append(pattern[i + 1])
+            i += 2
+            continue
+        i += 1
+        if ch == "%":
+            if not tokens or tokens[-1] is not _LIKE_ANY_RUN:
+                tokens.append(_LIKE_ANY_RUN)
+        elif ch == "_":
+            tokens.append(_LIKE_ANY_ONE)
+        else:
+            tokens.append(ch)
+    return tuple(tokens)
+
+
+def _like_sql_pattern(pattern: str) -> str:
+    """The canonical pattern for DuckDB `LIKE ? ESCAPE '\\'`: every literal %, _ and \\ escaped.
+
+    Canonicalizing also turns a trailing backslash, which DuckDB rejects, into `\\\\`.
+    """
+    out = []
+    for tok in _like_tokens(pattern):
+        if tok is _LIKE_ANY_RUN:
+            out.append("%")
+        elif tok is _LIKE_ANY_ONE:
+            out.append("_")
+        else:
+            assert isinstance(tok, str)
+            out.append("\\" + tok if tok in ("%", "_", "\\") else tok)
+    return "".join(out)
+
+
+def _like_segment_at(segment: tuple[_LikeToken, ...], value: str, pos: int) -> bool:
+    return all(tok is _LIKE_ANY_ONE or tok == value[pos + k] for k, tok in enumerate(segment))
+
+
+@functools.lru_cache(maxsize=256)
+def _like_shift_and_masks(segment: tuple[_LikeToken, ...]) -> tuple[dict[str, int], int]:
+    """Shift-And bit masks: bit k of masks[c] is set when token k matches c; `_` matches all."""
+    wild = sum(1 << k for k, tok in enumerate(segment) if tok is _LIKE_ANY_ONE)
+    masks: dict[str, int] = {}
+    for k, tok in enumerate(segment):
+        if tok is not _LIKE_ANY_ONE:
+            assert isinstance(tok, str)
+            masks[tok] = masks.get(tok, wild) | (1 << k)
+    return masks, wild
+
+
+def _like_shift_and(segment: tuple[_LikeToken, ...], value: str, start: int, end: int) -> int:
+    """Leftmost match of `segment` within value[start:end], by bit-parallel Shift-And.
+
+    Bit k of the state is set when the segment's first k + 1 tokens end at the current
+    character, so the scan is one pass over the value at O(len(segment) / 30) per character
+    (CPython's big-int digit size), whatever the data and pattern repeat.
+    """
+    masks, wild = _like_shift_and_masks(segment)
+    hit = 1 << (len(segment) - 1)
+    state = 0
+    get = masks.get
+    for i in range(start, end):
+        state = ((state << 1) | 1) & get(value[i], wild)
+        if state & hit:
+            return i - len(segment) + 1
+    return -1
+
+
+def _like_find(segment: tuple[_LikeToken, ...], value: str, start: int, end: int) -> int:
+    """Leftmost position in [start, end - len(segment)] where `segment` matches, else -1.
+
+    A segment of literals only is found with str.find. One that mixes literals and `_`
+    first locates its longest literal run with str.find (no occurrence: no match, cheaply),
+    then Shift-And scans from there, so overlapping candidates cannot make it quadratic.
+    """
+    last = end - len(segment)
+    if last < start:
+        return -1
+    best_at, best_len, run_at = 0, 0, 0
+    for k, tok in enumerate([*segment, _LIKE_ANY_ONE]):
+        if tok is _LIKE_ANY_ONE:
+            if k - run_at > best_len:
+                best_at, best_len = run_at, k - run_at
+            run_at = k + 1
+    if best_len == 0:  # only `_`: any position with room fits
+        return start
+    run = "".join(segment[best_at : best_at + best_len])  # type: ignore[arg-type]
+    if best_len == len(segment):
+        return value.find(run, start, end)
+    found = value.find(run, start + best_at, last + best_at + best_len)
+    if found < 0:
+        return -1
+    return _like_shift_and(segment, value, found - best_at, end)
+
+
+def _like_match(pattern: str, value: str) -> bool:
+    """Whole-value, case-sensitive LIKE match, the same as DuckDB's LIKE on code points.
+
+    The `%`s split the pattern into fixed-length segments: the first must match at the
+    start, the last at the end, and each middle one at its leftmost position after the
+    previous one (leftmost is always safe, since segments have a fixed length). Literal-only
+    segments are found with str.find, so long patterns and values stay fast.
+    """
+    tokens = _like_tokens(pattern)
+    cuts = [i for i, tok in enumerate(tokens) if tok is _LIKE_ANY_RUN]
+    bounds = zip([-1, *cuts], [*cuts, len(tokens)], strict=True)
+    segments = [tokens[a + 1 : b] for a, b in bounds]
+    if len(segments) == 1:  # no %
+        return len(value) == len(tokens) and _like_segment_at(tokens, value, 0)
+    first, *middle, last = segments
+    tail = len(value) - len(last)
+    if tail < len(first):
+        return False
+    if not _like_segment_at(first, value, 0) or not _like_segment_at(last, value, tail):
+        return False
+    pos = len(first)
+    for segment in middle:
+        found = _like_find(segment, value, pos, tail)
+        if found < 0:
+            return False
+        pos = found + len(segment)
+    return True
+
+
+def _as_double(value: int | float) -> float:
+    """A number as DuckDB's DOUBLE sees it (integers beyond 2**53 round; overflow is inf)."""
+    try:
+        return float(value)
+    except OverflowError:  # only ints this large: their sign needs no float conversion
+        return math.inf if value > 0 else -math.inf
+
+
+def _json_path(col: str) -> str:
+    return f"$.{col}"
+
+
 def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
+    """Compile a metadata filter to SQL whose truth matches `_matches_predicate_in_memory`.
+
+    Comparisons and IN may evaluate to NULL (absent key); under AND/OR in a WHERE that is
+    the same as FALSE. NOT would turn NULL into NULL, not TRUE, so its operand is coalesced
+    to FALSE first: every NOT is two-valued, exactly like Python's `not`.
+    """
+    if isinstance(pred, NullPredicate):
+        col = _validate_ident(pred.column)
+        if col in _BUILTIN_COLUMNS:  # NOT NULL columns
+            return ("(1 = 1)", []) if pred.negated else ("(1 = 0)", [])
+        jt = f"json_type(metadata, '{_json_path(col)}')"
+        if pred.negated:
+            return f"({jt} IS NOT NULL AND {jt} != 'NULL')", []
+        return f"({jt} IS NULL OR {jt} = 'NULL')", []
+
+    if isinstance(pred, LikePredicate):
+        col = _validate_ident(pred.column)
+        if not isinstance(pred.pattern, str):
+            raise ValueError(f"LIKE pattern must be a string, got {pred.pattern!r}")
+        neg = "NOT " if pred.negated else ""
+        like = _like_sql_pattern(pred.pattern)
+        if col in _BUILTIN_COLUMNS:
+            return f"""({neg}(("{col}" COLLATE "binary") LIKE ? ESCAPE '\\'))""", [like]
+        path = _json_path(col)
+        value_sql = f"json_extract_string(metadata, '{path}')"
+        type_ok = f"json_type(metadata, '{path}') = 'VARCHAR'"
+        return (
+            f"""COALESCE({type_ok} AND {neg}(({value_sql} COLLATE "binary") """
+            f"""LIKE ? ESCAPE '\\'), FALSE)""",
+            [like],
+        )
+
+    if isinstance(pred, NotExpr):
+        clause, params = _compile_predicate(pred.operand)
+        return f"(NOT COALESCE({clause}, FALSE))", params
+
     if isinstance(pred, ComparisonPredicate):
         op = _check_op(pred.op)
         col = _validate_ident(pred.column)
         kind = _type_class(pred.value)
         if kind is None:
             raise ValueError(f"Unsupported filter value: {pred.value!r}")
-        param: Any = float(pred.value) if kind == "num" else pred.value
+        param: Any = _as_double(pred.value) if kind == "num" else pred.value
         if col in _BUILTIN_COLUMNS:  # VARCHAR columns
-            return (f'("{col}" {op} ?)', [param]) if kind == "str" else ("(1 = 0)", [])
+            if kind != "str":
+                return "(1 = 0)", []
+            return f'(("{col}" COLLATE "binary") {op} ?)', [param]
         path = f"$.{col}"
-        if kind == "str":
-            value_sql = f"json_extract_string(metadata, '{path}')"
+        if kind == "str":  # binary: a NOCASE default collation must not change the result
+            value_sql = f"""(json_extract_string(metadata, '{path}') COLLATE "binary")"""
         else:
             sql_type = "BOOLEAN" if kind == "bool" else "DOUBLE"
             value_sql = f"TRY_CAST(json_extract(metadata, '{path}') AS {sql_type})"
         type_ok = f"json_type(metadata, '{path}') IN {_JSON_TYPES[kind]}"
+        if kind == "num":
+            # DuckDB orders NaN above every number (and NaN = NaN); Python compares it as
+            # unordered. A NaN value therefore matches no comparison, in both paths.
+            type_ok += f" AND NOT isnan({value_sql})"
         return f"({type_ok} AND {value_sql} {op} ?)", [param]
 
     if isinstance(pred, InPredicate):
@@ -313,10 +515,27 @@ def _matches_predicate_in_memory(pred: Predicate, hit: SearchHit) -> bool:
         kind = _type_class(actual)
         if kind is None or kind != _type_class(pred.value):
             return False
+        if kind == "num":  # as DOUBLEs, like SQL: 2**53 + 1 == 2**53, and NaN never matches
+            left = _as_double(actual)
+            return not math.isnan(left) and bool(
+                _OPS[_check_op(pred.op)](left, _as_double(pred.value))
+            )
         return bool(_OPS[_check_op(pred.op)](actual, pred.value))
 
     if isinstance(pred, InPredicate):
         return bool(pred.values) and _matches_predicate_in_memory(_in_as_or(pred), hit)
+
+    if isinstance(pred, NullPredicate):
+        return (hit_field(hit, pred.column) is None) != pred.negated
+
+    if isinstance(pred, LikePredicate):
+        value = hit_field(hit, pred.column)
+        if not isinstance(value, str) or not isinstance(pred.pattern, str):
+            return False  # only strings match LIKE and NOT LIKE alike
+        return _like_match(pred.pattern, value) != pred.negated
+
+    if isinstance(pred, NotExpr):
+        return not _matches_predicate_in_memory(pred.operand, hit)
 
     if isinstance(pred, BoolExpr):
         if pred.op == "AND":
@@ -395,6 +614,34 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
     if bm25_indexed and plan.search is not None and plan.search.kind in ("keyword", "hybrid"):
         cols += ", bm25_len"
     return f"SELECT {cols} FROM {table}{where_sql}", params
+
+
+def _build_delete_sql(plan: DeletePlan) -> list[tuple[str, list[Any]]]:
+    """(postings delete, chunk delete) with their params; the chunk delete is the last one.
+
+    The postings of the doomed chunks go first, selected by the same filter, so postings
+    never outlive their chunk. chunk_ids are matched in binary collation: a NOCASE default
+    must not take the postings of a chunk that differs only in case.
+
+    The postings delete names chunk_id even without a filter: a same-named table that is
+    not a postings table then fails to bind (and the transaction rolls back, as upsert does)
+    instead of being emptied.
+    """
+    table = f'"{_table_name(plan.collection)}"'
+    index = f'"{_postings_table(plan.collection)}"'
+    if plan.metadata_filter is None:
+        clause, params = "", []
+    else:
+        where, compiled = _compile_predicate(plan.metadata_filter)
+        clause, params = f" WHERE {where}", list(compiled)
+    return [
+        (
+            f'DELETE FROM {index} WHERE (chunk_id COLLATE "binary") IN '
+            f'(SELECT (chunk_id COLLATE "binary") FROM {table}{clause})',
+            list(params),
+        ),
+        (f"DELETE FROM {table}{clause}", list(params)),
+    ]
 
 
 def _finite(value: Any) -> float:
@@ -603,11 +850,7 @@ class DuckDBBackend:
                     f'SELECT COUNT(*) FROM "{tbl}" WHERE bm25_len IS NULL'
                 ).fetchone()
                 indexed = missing is None or missing[0] == 0
-            self._conn.execute(
-                f'CREATE TABLE IF NOT EXISTS "{postings}" ('
-                "chunk_id VARCHAR NOT NULL, doc_id VARCHAR NOT NULL, "
-                "term VARCHAR NOT NULL, tf INTEGER NOT NULL)"
-            )
+            self._conn.execute(_POSTINGS_DDL.format(table=postings))
             self._conn.execute(f'DELETE FROM "{tbl}" WHERE doc_id IN ({doc_placeholders})', doc_ids)
             was_empty = False
             if not indexed:
@@ -670,6 +913,33 @@ class DuckDBBackend:
             [collection],
         )
         return True
+
+    def delete_chunks(self, plan: DeletePlan) -> int:
+        """Delete the matching chunks and their BM25 postings in one transaction.
+
+        Postings go first (selected by the same filter), so BM25 statistics, which are
+        computed from the remaining rows and postings at query time, stay consistent.
+        """
+        if not self._collection_exists(plan.collection):
+            raise KeyError(f"Collection '{plan.collection}' does not exist")
+        self._conn.begin()
+        try:
+            # Files from before BM25 postings (#28) have no postings table: create the
+            # (empty) table exactly as upsert does, so the name always resolves the same way
+            # for both statements and no catalog lookup has to guess at it.
+            self._conn.execute(_POSTINGS_DDL.format(table=_postings_table(plan.collection)))
+            statements = _build_delete_sql(plan)
+            for sql, params in statements[:-1]:
+                self._conn.execute(sql, params)
+            row = self._conn.execute(*statements[-1]).fetchone()
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return int(row[0]) if row else 0
+
+    def explain_delete_sql(self, plan: DeletePlan) -> str:
+        return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
 
     def explain_sql(self, plan: SelectPlan) -> str:
         return _build_select_sql(plan, bm25_indexed=self._uses_postings(plan))[0]

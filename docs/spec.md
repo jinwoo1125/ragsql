@@ -31,7 +31,7 @@ RAGSQL에서 문서 청크가 저장되는 테이블을 **Collection**이라 부
 
 ---
 
-## 3. 핵심 문법 (6종)
+## 3. 핵심 문법 (7종)
 
 ### 3.1 `INGEST` — 문서 적재 · 청킹 · 임베딩
 파일을 읽어 청크로 나누고 임베딩을 생성해 Collection에 저장한다. Collection이 없으면 자동 생성한다.
@@ -61,7 +61,25 @@ FROM <collection>
 ```
 
 #### `WHERE` 절에서 지원하는 검색 연산자
-일반 비교 연산자(`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `AND`, `OR`, `(...)`)와 아래 RAG 전용 검색 연산자를 함께 사용할 수 있다.
+일반 비교 연산자(`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `IS [NOT] NULL`, `[NOT] LIKE`, `AND`, `OR`, `NOT`, `(...)`)와 아래 RAG 전용 검색 연산자를 함께 사용할 수 있다.
+
+#### 메타데이터 필터의 의미
+모든 필터는 참/거짓 두 값으로만 평가되며, DuckDB SQL(prefilter, `DELETE`)과 Python(postfilter)에서 결과가 같다.
+문자열 비교와 `LIKE`는 항상 대소문자를 구분하는 이진(코드 포인트) 비교이며, DuckDB 연결이나 컬럼에 `NOCASE` 같은 정렬 규칙이 설정되어 있어도 바뀌지 않는다.
+
+| 연산자 | 참이 되는 경우 | 키가 없거나 값이 JSON `null` |
+| :--- | :--- | :--- |
+| `=`, `!=`, `<`, … , `IN` | 값과 리터럴이 같은 타입 계열(문자열·숫자·불리언)이고 비교가 참. 숫자는 배정밀도(DOUBLE)로 비교하며(2^53보다 큰 정수는 반올림됨), 값이 NaN이면 어떤 비교도 거짓 | 거짓 (`!=`도 거짓) |
+| `k IS NULL` | 키가 없거나 값이 JSON `null` | 참 |
+| `k IS NOT NULL` | 키가 있고 값이 `null`이 아님 | 거짓 |
+| `k LIKE '<pattern>'` | 값이 문자열이고 패턴과 전체 일치 | 거짓 |
+| `k NOT LIKE '<pattern>'` | 값이 문자열이고 패턴과 불일치 | 거짓 |
+| `NOT <filter>` | 괄호 안 필터가 거짓 | 괄호 안 필터의 반대 |
+
+* `LIKE` 패턴: `%`는 0개 이상의 아무 문자(줄바꿈 포함), `_`는 정확히 한 문자(한글·이모지도 한 문자)다. 대소문자를 구분한다. `\`는 다음 문자를 글자 그대로 취급한다(`'50\%'`, `'a\_b'`). 문자열 리터럴에서 `\\`는 백슬래시 하나가 되므로, 글자 그대로의 백슬래시는 `'a\\\\b'`처럼 쓴다(`a\b`와 일치). 패턴은 문자열 리터럴이어야 하며, 숫자·불리언이면 플래너 에러다.
+* 기본 컬럼(`chunk_id`, `doc_id`, `source`, `content`)은 항상 문자열 값이 있으므로 `IS NULL`은 항상 거짓, `LIKE`는 그 값에 적용된다.
+* `NOT`은 순수 논리 부정이다. 따라서 `NOT (category = 'hr')`는 `category` 키가 없는 청크도 포함하지만, `category != 'hr'`는 포함하지 않는다. `NOT`으로 RAG 검색 연산자를 감쌀 수는 없다.
+* 이름이 `not`인 메타데이터 키(대소문자 구분: `not`, `NOT`, `Not`은 서로 다른 키)도 `not = 1`, `not IN (...)`, `not IS NULL`처럼 쓸 수 있다. 단 `not NOT LIKE '…'`가 모호하므로 이 키에는 `[NOT] LIKE`를 쓸 수 없다(문법 에러).
 
 1. **벡터 유사도 검색**:
    ```sql
@@ -134,6 +152,22 @@ EXPLAIN ANALYZE <statement>;
 ```sql
 SHOW COLLECTIONS;
 DROP COLLECTION <collection>;
+```
+
+### 3.6 `DELETE FROM` — 청크 삭제
+```sql
+DELETE FROM <collection> [WHERE <metadata_filter>];
+```
+
+* `WHERE`에는 메타데이터 필터(3.2의 비교·`IS NULL`·`LIKE`·`NOT` 등)만 올 수 있다. `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`가 있으면 플래너 에러다.
+* `WHERE`가 없으면 컬렉션의 모든 청크를 지운다. `DROP COLLECTION`과 달리 컬렉션 자체(임베딩 모델 등록 포함)는 남는다.
+* 없는 컬렉션이면 `SELECT`와 같은 "does not exist" 에러를 낸다.
+* 청크와 BM25 포스팅 역색인을 한 트랜잭션에서 함께 지우므로, 이후 `KEYWORD`/`HYBRID` 검색의 BM25 통계는 남은 청크만으로 계산된다.
+* 해당 컬렉션의 시맨틱 캐시를 무효화하고, 결과로 `collection`과 `deleted_chunks`(삭제한 청크 수, 0일 수 있음)를 반환한다.
+* `EXPLAIN DELETE ...`는 실행하지 않고 백엔드 SQL과 `DeleteChunks` 단계를 보여 준다. `EXPLAIN ANALYZE DELETE ...`는 실제로 삭제한다.
+
+```sql
+DELETE FROM hr_docs WHERE source LIKE 'archive/%' OR updated_at IS NULL;
 ```
 
 ---
@@ -218,9 +252,11 @@ executable_stmt: ingest_stmt
                | ask_stmt
                | show_collections_stmt
                | drop_collection_stmt
+               | delete_stmt
 
 show_collections_stmt: "SHOW" "COLLECTIONS"
 drop_collection_stmt: "DROP" "COLLECTION" IDENT
+delete_stmt: "DELETE" "FROM" IDENT where_clause?
 
 ingest_stmt: "INGEST" "FROM" STRING "INTO" IDENT
              chunk_clause?
@@ -246,7 +282,8 @@ score_func: "SCORE" "(" ")"
 where_clause: "WHERE" bool_expr
 bool_expr: bool_term ("OR" bool_term)*
 bool_term: bool_factor ("AND" bool_factor)*
-bool_factor: "(" bool_expr ")"
+bool_factor: "NOT" bool_factor
+           | "(" bool_expr ")"
            | rag_predicate
            | comparison
 
@@ -256,6 +293,8 @@ rag_predicate: IDENT "SIMILAR" "TO" STRING
 
 comparison: IDENT comp_op literal
           | IDENT "IN" "(" literal ("," literal)* ")"
+          | IDENT "IS" "NOT"? "NULL"
+          | IDENT "NOT"? "LIKE" literal   -- 문자열 패턴만 플래너가 허용
 
 comp_op: "=" | "!=" | "<" | "<=" | ">" | ">="
 
@@ -281,5 +320,5 @@ literal: STRING | FLOAT | INT | BOOL
 MVP 단순성을 유지하기 위해 아래 기능은 v0.1에서 제외한다.
 * `JOIN`, `GROUP BY`, `HAVING`, 집계 함수(`COUNT`, `SUM` 등)
 * `ASK ... WITH CONTEXT (...)` 외의 일반 중첩 서브쿼리
-* `UPDATE` / `DELETE` / 트랜잭션
+* `UPDATE` / 사용자 트랜잭션 (`DELETE FROM`은 3.6에서 지원)
 * 사용자 정의 함수(UDF)
