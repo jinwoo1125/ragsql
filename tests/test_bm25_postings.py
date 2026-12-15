@@ -104,6 +104,42 @@ def test_reingest_shrunken_document_removes_stale_postings() -> None:
     _assert_same(backend, chunks)
 
 
+def test_reingest_multiple_documents_replaces_chunks_and_postings_without_duplicates() -> None:
+    backend = DuckDBBackend()
+    initial = [
+        _chunk("d1_0", "d1", "연차 이월 규정"),
+        _chunk("d1_1", "d1", "연차 신청 방법"),
+        _chunk("d2_0", "d2", "재택근무 안내"),
+        _chunk("d3_0", "d3", "보안 접속 절차"),
+    ]
+    backend.upsert_chunks("c", initial)
+
+    updated = [
+        _chunk("d1_0", "d1", "연차 규정 개정"),
+        _chunk("d2_0", "d2", "재택근무 신규 안내"),
+        _chunk("d3_0", "d3", "보안 접속 절차"),
+    ]
+    backend.upsert_chunks("c", updated)
+
+    chunk_rows = backend._conn.execute(
+        'SELECT chunk_id, doc_id, content FROM "col_c" ORDER BY chunk_id'
+    ).fetchall()
+    assert chunk_rows == [(c.chunk_id, c.doc_id, c.content) for c in updated]
+
+    posting_rows = backend._conn.execute(
+        'SELECT chunk_id, doc_id, term, tf FROM "bm25_c" ORDER BY chunk_id, term'
+    ).fetchall()
+    assert len(posting_rows) == len(set(posting_rows))
+
+    fresh = DuckDBBackend()
+    fresh.upsert_chunks("c", updated)
+    fresh_postings = fresh._conn.execute(
+        'SELECT chunk_id, doc_id, term, tf FROM "bm25_c" ORDER BY chunk_id, term'
+    ).fetchall()
+    assert posting_rows == fresh_postings
+    _assert_same(backend, updated)
+
+
 def test_failed_upsert_rolls_back_postings() -> None:
     backend = DuckDBBackend()
     backend.upsert_chunks("c", _docs())
