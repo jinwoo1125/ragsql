@@ -424,6 +424,34 @@ Cold queries, Optimizer OFF vs ON (category filter + Hybrid + `RERANK TOP 5`, `L
 
 > **Result**: the reranker lifts Recall@1 from 0.57–0.67 to 0.77, mostly in the `hard_negative` bucket (0.50–0.75 → 1.00). The optimizer's adaptive rerank skips 75% of reranker calls for **ΔRecall@1 −0.036** (one query: a keyword-stuffed decoy leads by more than the 15% gap, so the reranker that would have fixed it is skipped) and ΔRecall@3 0. These are mock providers (lexical feature hashing and overlap). The `paraphrase` bucket needs a semantic embedder or reranker, so it is excluded from the overall row above; `code_year` saturates at 1.00 because exact-token hashing tells `2025년`/`2026년` apart. Both buckets are meant for real embedders and rerankers (`--provider ollama|openai`, `--reranker cohere|jina`).
 
+### 2d. Answer Quality with a Local LLM (`run_answer_eval.py`)
+
+The retrieval tables above score which chunks come back. `run_answer_eval.py` scores the answer: it asks the same 28 questions as `run_hard_eval.py` through `ASK ... WITH CONTEXT (SELECT ...)`, with the same 227-chunk corpus, and checks whether the answer states the gold facts (rule-based, no LLM judge). Each question is answered under eight conditions on identical documents, so the effect of RAGSQL is a difference, not a guess. Every retrieval condition uses the same `category = ...` filter.
+
+```bash
+uv run python benchmarks/run_answer_eval.py --provider ollama --embed-model embeddinggemma --llm-model qwen3:8b
+```
+
+Fact recall (share of gold facts found in the answer), embeddings `embeddinggemma`, mock reranker, one run per model:
+
+| Generator | A: no context | B: whole category | C: vector top 3 | D1: keyword | D2: hybrid | D3: hybrid RRF | D4: + rerank | D5: + `EXPAND WINDOW 1` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| llama3.2:3b | 0.02 | 0.76 | 0.82 | 0.66 | 0.75 | 0.80 | 0.71 | 0.80 |
+| mistral-nemo | 0.05 | 0.79 | 0.86 | 0.70 | 0.85 | 0.84 | 0.82 | **0.89** |
+| gpt-oss:20b | 0.04 | 0.85 | 0.85 | 0.77 | 0.81 | 0.85 | 0.82 | **0.90** |
+| qwen3:8b | 0.03 | **0.95** | 0.90 | 0.77 | 0.88 | 0.88 | 0.86 | 0.93 |
+
+Cost and the `multi_chunk` bucket (answers that span 2–3 chunks):
+
+| Generator | Latency B → D2 | `multi_chunk` D4 → D5 | Refusals on 8 unanswerable questions (B / D5) |
+| :--- | :---: | :---: | :---: |
+| llama3.2:3b | 0.66 s → 0.50 s | 0.25 → 0.65 | 0.50 / 0.50 |
+| mistral-nemo | 2.0 s → 1.2 s | 0.32 → 0.65 | 0.62 / 0.50 |
+| gpt-oss:20b | 5.2 s → 4.7 s | 0.50 → 0.85 | 1.00 / 0.88 |
+| qwen3:8b | 10.9 s → 8.4 s | 0.50 → 0.85 | 1.00 / 1.00 |
+
+> **Result**: without context the models answer almost nothing (0.02–0.05), because the facts are in a private synthetic corpus. Retrieving 3 chunks matches handing over the whole category (B, 17x more text) within noise, and is faster. `EXPAND WINDOW 1` is what recovers `multi_chunk` answers (+0.33 to +0.40 for every model above) and is the best retrieval condition for three of the four. `KEYWORD MATCH` alone is the weakest (it finds none of the `paraphrase` questions for llama3.2:3b) and `D2`/`D3` are indistinguishable. Whether a model says "not in the documents" depends more on the model family than on its size, and the refusal check is a keyword heuristic over only 8 questions. With 28 questions and one run, differences of about 0.05 are noise. Results for all ten local models are in #55.
+
 ### 3. Scale Benchmark (1k / 10k / 50k chunks)
 
 ```bash
