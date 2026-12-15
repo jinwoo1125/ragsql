@@ -841,7 +841,6 @@ class DuckDBBackend:
             for c, n_tokens in zip(chunks, lengths, strict=True)
         ]
         doc_ids = sorted({c.doc_id for c in chunks} | set(replace_doc_ids))
-        doc_placeholders = ", ".join("?" for _ in doc_ids)
         postings = _postings_table(collection)
         # Re-ingesting a document replaces all of its chunks (and postings), so a shrunken
         # or emptied file leaves no stale tail. One transaction, including the collection's
@@ -861,7 +860,9 @@ class DuckDBBackend:
                 ).fetchone()
                 indexed = missing is None or missing[0] == 0
             self._conn.execute(_POSTINGS_DDL.format(table=postings))
-            self._conn.execute(f'DELETE FROM "{tbl}" WHERE doc_id IN ({doc_placeholders})', doc_ids)
+            self._conn.execute(
+                f'DELETE FROM "{tbl}" WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))', [doc_ids]
+            )
             was_empty = False
             if not indexed:
                 count_row = self._conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
@@ -878,7 +879,8 @@ class DuckDBBackend:
                 )
             if indexed:
                 self._conn.execute(
-                    f'DELETE FROM "{postings}" WHERE doc_id IN ({doc_placeholders})', doc_ids
+                    f'DELETE FROM "{postings}" WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))',
+                    [doc_ids],
                 )
                 self._insert_postings(collection, ids, docs, terms, tfs)
             else:

@@ -191,6 +191,14 @@ def test_metric_functions(hard_eval: ModuleType) -> None:
     assert hard_eval.ndcg_at(["r1"], ("r1",), 5) == 1.0
 
 
+def test_metric_functions_empty_relevant(hard_eval: ModuleType) -> None:
+    for ranked in (["a", "b"], []):
+        assert hard_eval.recall_at(ranked, (), 5) == 0.0
+        assert hard_eval.mrr_at(ranked, (), 5) == 0.0
+        assert hard_eval.ndcg_at(ranked, (), 5) == 0.0
+    assert hard_eval.ndcg_at(["a"], ("a",), 0) == 0.0
+
+
 def test_default_run_has_no_expand_window_section(run: dict[str, Any]) -> None:
     assert "expand_window" not in run  # opt-in: the default schema is unchanged
 

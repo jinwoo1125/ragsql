@@ -440,10 +440,14 @@ def build_corpus(
 
 
 def recall_at(ranked: Sequence[str], relevant: Sequence[str], k: int) -> float:
+    if not relevant:
+        return 0.0
     return len(set(ranked[:k]) & set(relevant)) / len(relevant)
 
 
 def mrr_at(ranked: Sequence[str], relevant: Sequence[str], k: int) -> float:
+    if not relevant:
+        return 0.0
     for rank, chunk_id in enumerate(ranked[:k], 1):
         if chunk_id in relevant:
             return 1.0 / rank
@@ -451,9 +455,11 @@ def mrr_at(ranked: Sequence[str], relevant: Sequence[str], k: int) -> float:
 
 
 def ndcg_at(ranked: Sequence[str], relevant: Sequence[str], k: int) -> float:
+    if not relevant:
+        return 0.0
     dcg = sum(1.0 / math.log2(r + 1) for r, cid in enumerate(ranked[:k], 1) if cid in relevant)
     idcg = sum(1.0 / math.log2(r + 1) for r in range(1, min(len(relevant), k) + 1))
-    return dcg / idcg
+    return dcg / idcg if idcg else 0.0
 
 
 @dataclass(frozen=True)
