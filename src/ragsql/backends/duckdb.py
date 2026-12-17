@@ -10,7 +10,7 @@ import operator
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import duckdb
@@ -51,6 +51,29 @@ _POSTINGS_DDL = (
 )
 # Columns of a full row, in the order _row_to_hit expects.
 _FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
+
+
+@dataclass(frozen=True)
+class CostConfig:
+    """Constants for the backend's size-aware choice of physical path (#59).
+
+    `single_scan_max_rows`: a search with a LIMIT on a collection of at most this many rows
+    runs one full scan instead of the pushed-down top-k (`SIMILAR TO`) or the two-stage late
+    materialization (`KEYWORD` / `HYBRID`). Both paths return the same rows; below about
+    500-800 rows the single scan is faster because the two-stage paths pay a fixed cost for
+    the extra sort or statement (measured with mock providers in #59). The count is the whole
+    collection's, even with a metadata filter, so a filter can only make this conservative.
+    0 always takes the two-stage paths, as before #59.
+    """
+
+    single_scan_max_rows: int = 500
+
+    def __post_init__(self) -> None:
+        if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
+            got = self.single_scan_max_rows
+            raise ValueError(f"single_scan_max_rows must be a non-negative int, got {got!r}")
+
+
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
     "=": operator.eq,
     "!=": operator.ne,
@@ -574,7 +597,9 @@ def _late_materializes(plan: SelectPlan, use_postings: bool) -> bool:
     )
 
 
-def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[str, list[Any]]:
+def _build_select_sql(
+    plan: SelectPlan, *, bm25_indexed: bool = False, single_scan: bool = False
+) -> tuple[str, list[Any]]:
     """The candidate SQL statement both query() runs and explain_sql() shows.
 
     Returns the SQL and its params after the query embedding, which query() binds first
@@ -586,6 +611,7 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
     With a BM25 index, keyword/hybrid search also reads each row's token count, and
     query() runs one more statement to look up the query terms' postings. When that search
     `_late_materializes`, this is only its stage-1 scoring scan (no content or metadata).
+    `single_scan` (a small collection, see `CostConfig`) skips both two-stage shapes.
     """
     table = f'"{_table_name(plan.collection)}"'
     where_sql = ""
@@ -593,7 +619,7 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
     if plan.metadata_filter is not None and plan.filter_mode != "postfilter":
         clause, params = _compile_predicate(plan.metadata_filter)
         where_sql = f" WHERE {clause}"
-    if _pushes_down_topk(plan):
+    if not single_scan and _pushes_down_topk(plan):
         sql = (
             "SELECT chunk_id, doc_id, source, content, metadata, "
             "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
@@ -602,7 +628,7 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
             f"{where_sql}) ORDER BY vec_score DESC, _rid ASC LIMIT ?"
         )
         return sql, [*params, plan.candidate_limit]
-    if _late_materializes(plan, bm25_indexed):
+    if not single_scan and _late_materializes(plan, bm25_indexed):
         assert plan.search is not None
         cols = "chunk_id"
         if plan.search.kind == "hybrid":
@@ -654,8 +680,11 @@ def _finite(value: Any) -> float:
 class DuckDBBackend:
     """Local DuckDB-backed storage and retrieval engine."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(self, db_path: str = ":memory:", *, cost_config: CostConfig | None = None) -> None:
         self._conn = duckdb.connect(db_path)
+        self.cost_config = cost_config or CostConfig()
+        # Row count per collection for the size-aware path choice; dropped on every write.
+        self._row_counts: dict[str, int] = {}
         self._conn.execute(
             f'CREATE TABLE IF NOT EXISTS "{_REGISTRY_TABLE}" (name VARCHAR PRIMARY KEY)'
         )
@@ -845,6 +874,7 @@ class DuckDBBackend:
         # Re-ingesting a document replaces all of its chunks (and postings), so a shrunken
         # or emptied file leaves no stale tail. One transaction, including the collection's
         # creation and registry row, so a failed upsert leaves nothing behind.
+        self._row_counts.pop(collection, None)
         self._conn.begin()
         try:
             tbl = self._ensure_collection(collection, embed_model, embed_dim=embed_dim)
@@ -915,6 +945,7 @@ class DuckDBBackend:
         return infos
 
     def drop_collection(self, collection: str) -> bool:
+        self._row_counts.pop(collection, None)
         if not self._collection_exists(collection):
             return False
         tbl = _table_name(collection)
@@ -934,6 +965,7 @@ class DuckDBBackend:
         """
         if not self._collection_exists(plan.collection):
             raise KeyError(f"Collection '{plan.collection}' does not exist")
+        self._row_counts.pop(plan.collection, None)
         self._conn.begin()
         try:
             # Files from before BM25 postings (#28) have no postings table: create the
@@ -954,7 +986,47 @@ class DuckDBBackend:
         return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
 
     def explain_sql(self, plan: SelectPlan) -> str:
-        return _build_select_sql(plan, bm25_indexed=self._uses_postings(plan))[0]
+        use_postings = self._uses_postings(plan)
+        single_scan = self._single_scan(plan, use_postings)
+        return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
+
+    def explain_path(self, plan: SelectPlan) -> str | None:
+        """Which physical path a search takes and why (#59); None when there is no choice."""
+        use_postings = self._uses_postings(plan)
+        pushed = _pushes_down_topk(plan)
+        if not (pushed or _late_materializes(plan, use_postings)):
+            return None
+        two_stage = "top-k pushdown" if pushed else "late materialization"
+        limit = self.cost_config.single_scan_max_rows
+        if limit == 0:
+            return f"{two_stage} (single scan disabled)"
+        rows = self._row_count(plan.collection)
+        if rows is None:
+            return None
+        if rows <= limit:
+            return f"single scan (rows={rows} <= {limit})"
+        return f"{two_stage} (rows={rows} > {limit})"
+
+    def _row_count(self, collection: str) -> int | None:
+        """The collection's row count, cached until the next write; None if it does not exist."""
+        if collection in self._row_counts:
+            return self._row_counts[collection]
+        if not self._collection_exists(collection):
+            return None
+        row = self._conn.execute(f'SELECT COUNT(*) FROM "{_table_name(collection)}"').fetchone()
+        count = int(row[0]) if row else 0
+        self._row_counts[collection] = count
+        return count
+
+    def _single_scan(self, plan: SelectPlan, use_postings: bool) -> bool:
+        """True when a two-stage path applies but the collection is small enough (#59)."""
+        if not (_pushes_down_topk(plan) or _late_materializes(plan, use_postings)):
+            return False
+        limit = self.cost_config.single_scan_max_rows
+        if limit == 0:
+            return False
+        rows = self._row_count(plan.collection)
+        return rows is not None and rows <= limit
 
     def _uses_postings(self, plan: SelectPlan) -> bool:
         return (
@@ -978,7 +1050,8 @@ class DuckDBBackend:
 
         search = plan.search
         use_postings = self._uses_postings(plan)
-        sql, params = _build_select_sql(plan, bm25_indexed=use_postings)
+        single_scan = self._single_scan(plan, use_postings)
+        sql, params = _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)
         has_vec = search is not None and search.kind in ("similar", "hybrid")
         if has_vec:
             if query_embedding is None:
@@ -1002,10 +1075,10 @@ class DuckDBBackend:
                 hits = hits[: plan.candidate_limit]
             return hits
 
-        if _pushes_down_topk(plan):
+        if not single_scan and _pushes_down_topk(plan):
             # Already the top `candidate_limit` rows, score-descending, NaN/NULL as 0.0.
             return [self._row_to_hit(r, score=float(r[5])) for r in rows]
-        if _late_materializes(plan, use_postings):
+        if not single_scan and _late_materializes(plan, use_postings):
             return self._query_late(plan, rows)
 
         vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)

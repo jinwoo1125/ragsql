@@ -13,7 +13,7 @@ from dataclasses import replace
 import pytest
 
 from ragsql import build_plan, parse
-from ragsql.backends import ChunkRecord, DuckDBBackend, SearchHit
+from ragsql.backends import ChunkRecord, CostConfig, DuckDBBackend, SearchHit
 from ragsql.backends import duckdb as duckdb_backend
 from ragsql.backends.duckdb import (
     _bm25_scores,
@@ -24,6 +24,9 @@ from ragsql.backends.duckdb import (
 )
 from ragsql.planner import SelectPlan
 from ragsql.providers import MockEmbeddingProvider
+
+# These tests target the two-stage paths, so the size-aware single scan (#59) is off.
+TWO_STAGE = CostConfig(single_scan_max_rows=0)
 
 CATS = ("hr", "eng", "fin")
 
@@ -133,7 +136,7 @@ SEARCHES = [
 @pytest.fixture(scope="module")
 def env() -> tuple[DuckDBBackend, MockEmbeddingProvider]:
     embedder = MockEmbeddingProvider(dim=64)
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _corpus(embedder))
     backend.upsert_chunks("empty", [])
     return backend, embedder
@@ -177,7 +180,7 @@ def test_query_empty_collection(
 
 def _pushdown_backend(embedder: MockEmbeddingProvider) -> DuckDBBackend:
     """Many exact ties, zero vectors, and rowid gaps from re-ingesting documents."""
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _corpus(embedder))
     # Re-ingest every third document (DELETE + INSERT): those rows move to the end of the
     # table with new rowids, so tie order must follow the new scan order, not chunk_id.
@@ -213,7 +216,7 @@ def _unlimited(plan: SelectPlan) -> SelectPlan:
 
 def test_similar_pushdown_ties_follow_rowid_not_chunk_id() -> None:
     embedder = MockEmbeddingProvider(dim=64)
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     dup = "연차 이월 안내 문서"
     vec = embedder.embed([dup])[0]
     rows = [ChunkRecord(cid, cid, f"{cid}.md", dup, vec, {}) for cid in ("b", "a", "c")]
@@ -250,7 +253,7 @@ def test_zero_vector_scores_are_zero_not_nan() -> None:
     ],
 )
 def test_pushdown_conditions_and_explain(sql: str, pushed: bool) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _corpus(MockEmbeddingProvider(dim=64)))
     plan = build_plan(parse(sql))
     assert isinstance(plan, SelectPlan)

@@ -165,6 +165,11 @@ EXPLAIN ANALYZE <statement>;
 
 * `EXPLAIN`: 쿼리를 실행하지 않고 실행 단계, 변환된 백엔드 SQL, 사용할 모델 정보를 출력한다.
 * `EXPLAIN ANALYZE`: 쿼리를 실제 실행하고 각 단계(Filter/Vector/BM25/Rerank/LLM)의 소요 시간(ms)과 후보 건수 변화를 출력한다.
+* 검색에 `LIMIT`이 있고 postfilter가 아니면 DuckDB 백엔드는 두 물리 경로 중 하나를 고르고, 결과의 `backend_path`(CLI의 `Backend path:`)에 이유와 함께 표시한다(#59).
+  * 컬렉션 행 수가 `CostConfig.single_scan_max_rows`(기본 500) 이하이면 전체를 한 번에 스캔한다(`single scan (rows=N <= 500)`).
+  * 넘으면 `SIMILAR TO`는 DuckDB 안에서 정렬·`LIMIT`하고(`top-k pushdown`), `KEYWORD MATCH`/`HYBRID MATCH`는 점수 계산에 필요한 열만 먼저 읽은 뒤 상위 행만 다시 가져온다(`late materialization`).
+  * 두 경로의 결과 행·점수·동점 순서는 같다. 행 수는 메타데이터 필터와 무관하게 컬렉션 전체 기준이며, 쓰기(`INGEST`, `DELETE`, `DROP`) 때마다 다시 센다. `DuckDBBackend(cost_config=CostConfig(single_scan_max_rows=0))`은 항상 두 단계 경로를 쓴다.
+  * `explain_path`가 없는 커스텀 백엔드는 `backend_path`가 `None`이다.
 
 ### 3.5 Collection 관리 (유틸리티)
 ```sql
