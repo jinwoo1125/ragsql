@@ -8,10 +8,13 @@ import duckdb
 import pytest
 
 from ragsql import build_plan, parse
-from ragsql.backends import ChunkRecord, DuckDBBackend, SearchHit
+from ragsql.backends import ChunkRecord, CostConfig, DuckDBBackend, SearchHit
 from ragsql.backends import duckdb as duckdb_backend
 from ragsql.planner import SelectPlan
 from ragsql.providers import MockEmbeddingProvider
+
+# These tests target the two-stage paths, so the size-aware single scan (#59) is off.
+TWO_STAGE = CostConfig(single_scan_max_rows=0)
 
 EMB = MockEmbeddingProvider(dim=32)
 
@@ -81,7 +84,7 @@ def _postings(backend: DuckDBBackend) -> set[tuple[str, str, str, int]]:
 
 
 def test_new_collection_is_indexed_and_matches_python() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     assert backend._bm25_indexed("c")
     assert ("c0", "c", "연차", 3) in _postings(backend)
@@ -91,21 +94,21 @@ def test_new_collection_is_indexed_and_matches_python() -> None:
 
 
 def test_reingest_shrunken_document_removes_stale_postings() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     shrunk = [_chunk("a0", "a", "재택근무 안내")]  # doc "a" now has one chunk, new text
     backend.upsert_chunks("c", shrunk)
     chunks = [*shrunk, *(c for c in _docs() if c.doc_id != "a")]
     assert not any(p[0] == "a1" for p in _postings(backend))
     assert not any(p[0] == "a0" and p[2] == "연차" for p in _postings(backend))
-    fresh = DuckDBBackend()
+    fresh = DuckDBBackend(cost_config=TWO_STAGE)
     fresh.upsert_chunks("c", chunks)
     assert _postings(backend) == _postings(fresh)
     _assert_same(backend, chunks)
 
 
 def test_reingest_multiple_documents_replaces_chunks_and_postings_without_duplicates() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     initial = [
         _chunk("d1_0", "d1", "연차 이월 규정"),
         _chunk("d1_1", "d1", "연차 신청 방법"),
@@ -131,7 +134,7 @@ def test_reingest_multiple_documents_replaces_chunks_and_postings_without_duplic
     ).fetchall()
     assert len(posting_rows) == len(set(posting_rows))
 
-    fresh = DuckDBBackend()
+    fresh = DuckDBBackend(cost_config=TWO_STAGE)
     fresh.upsert_chunks("c", updated)
     fresh_postings = fresh._conn.execute(
         'SELECT chunk_id, doc_id, term, tf FROM "bm25_c" ORDER BY chunk_id, term'
@@ -141,7 +144,7 @@ def test_reingest_multiple_documents_replaces_chunks_and_postings_without_duplic
 
 
 def test_failed_upsert_rolls_back_postings() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     before = _postings(backend)
     dup = [_chunk("x0", "x", "연차 중복"), _chunk("x0", "x", "연차 중복")]  # PK violation
@@ -151,7 +154,7 @@ def test_failed_upsert_rolls_back_postings() -> None:
 
 
 def test_drop_and_recreate_collection() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     assert backend.drop_collection("c")
     tables = {r[0] for r in backend._conn.execute("SHOW TABLES").fetchall()}
@@ -162,7 +165,7 @@ def test_drop_and_recreate_collection() -> None:
 
 
 def test_collection_names_cannot_collide_with_postings_tables() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     backend.upsert_chunks("bm25_c", [_chunk("z0", "z", "다른 컬렉션")])
     assert {p[0] for p in _postings(backend)} == {"a0", "a1", "b0", "c0"}  # e0 has no tokens
@@ -171,10 +174,10 @@ def test_collection_names_cannot_collide_with_postings_tables() -> None:
 
 def test_file_database_reopens_indexed(tmp_path: Path) -> None:
     db = str(tmp_path / "rag.duckdb")
-    backend = DuckDBBackend(db)
+    backend = DuckDBBackend(db, cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     backend.close()
-    reopened = DuckDBBackend(db)
+    reopened = DuckDBBackend(db, cost_config=TWO_STAGE)
     assert reopened._bm25_indexed("c")
     _assert_same(reopened, _docs())
     reopened.close()
@@ -207,9 +210,11 @@ def test_legacy_file_falls_back_then_indexes_on_next_upsert(tmp_path: Path) -> N
         )
     conn.close()
 
-    backend = DuckDBBackend(db)
+    backend = DuckDBBackend(db, cost_config=TWO_STAGE)
     assert not backend._bm25_indexed("c")
-    fresh = DuckDBBackend()  # same rows in the same order, indexed from the start
+    fresh = DuckDBBackend(
+        cost_config=TWO_STAGE
+    )  # same rows in the same order, indexed from the start
     fresh.upsert_chunks("c", _docs())
     for q in QUERIES:  # Python fallback on the legacy file == postings on a new collection
         assert _run(backend, q) == _run(fresh, q), q
@@ -225,7 +230,7 @@ def test_legacy_file_falls_back_then_indexes_on_next_upsert(tmp_path: Path) -> N
 
 
 def test_stale_index_version_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     monkeypatch.setattr(duckdb_backend, "_BM25_INDEX_VERSION", 2)
     assert not backend._bm25_indexed("c")
@@ -238,7 +243,7 @@ def test_stale_index_version_falls_back(monkeypatch: pytest.MonkeyPatch) -> None
 def test_postings_path_is_used_and_small_candidate_sets_fall_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     calls: list[int] = []
     real = duckdb_backend._bm25_scores_from_postings
@@ -256,7 +261,7 @@ def test_postings_path_is_used_and_small_candidate_sets_fall_back(
 
 
 def test_rows_written_by_older_ragsql_fall_back_and_heal() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     old = _chunk("o0", "o", "연차 이월 예전 버전이 쓴 행")
     backend._conn.execute(  # pre-#28 INSERT: no bm25_len, no postings
@@ -326,7 +331,7 @@ class _SqlLog:
 
 @pytest.mark.parametrize("sql", LATE_QUERIES)
 def test_late_materialization_matches_full_scan(sql: str) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     plan = _plan(sql)
     assert duckdb_backend._late_materializes(plan, backend._uses_postings(plan))
@@ -348,7 +353,7 @@ def test_late_small_candidate_fallback_matches_full_scan(
     monkeypatch: pytest.MonkeyPatch, sql: str
 ) -> None:
     monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 200)  # the default
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     calls: list[int] = []
     real = duckdb_backend._bm25_scores_from_postings
@@ -364,7 +369,7 @@ def test_late_small_candidate_fallback_matches_full_scan(
 
 @pytest.mark.parametrize("sql", LATE_QUERIES)
 def test_late_path_with_rows_from_older_ragsql(sql: str) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     old = _chunk("o0", "o", "연차 이월 재택 예전 버전이 쓴 행", "eng")
     backend._conn.execute(  # pre-#28 INSERT: NULL bm25_len, no postings
@@ -384,7 +389,7 @@ def test_late_path_with_rows_from_older_ragsql(sql: str) -> None:
 
 
 def test_late_limit_larger_than_collection_returns_every_row() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     hits = _run(backend, "SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 1000")
     assert sorted(h.chunk_id for h in hits) == sorted(c.chunk_id for c in _docs())
@@ -393,7 +398,7 @@ def test_late_limit_larger_than_collection_returns_every_row() -> None:
 
 @pytest.mark.parametrize("limit", [1, 2, 3, 4, 100])
 def test_late_hybrid_ties_keep_scan_order(limit: int) -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     same = "연차 이월 안내"
     docs = [_chunk(cid, cid, same) for cid in ("t3", "t1", "t2")]
     docs += [_chunk("x", "x", "재택근무 신청"), _chunk("y", "y", "연차")]
@@ -408,7 +413,7 @@ def test_late_hybrid_ties_keep_scan_order(limit: int) -> None:
 
 
 def test_late_materialization_conditions() -> None:
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
 
     def late(sql: str, optimize: bool = True) -> bool:
@@ -433,7 +438,7 @@ def test_late_scores_are_mapped_by_chunk_id_not_fetch_order(
 ) -> None:
     """Stage 1 rows in an order DuckDB would never return still get their own scores."""
     monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", min_candidates)
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     sql = "SELECT * FROM c WHERE content KEYWORD MATCH '연차 이월' LIMIT 1000"
     plan = _plan(sql)
@@ -465,7 +470,7 @@ def _late_statements(backend: DuckDBBackend, sql: str) -> tuple[list[SearchHit],
 @pytest.mark.parametrize("sql", LATE_QUERIES)
 def test_late_fallback_runs_two_statements(monkeypatch: pytest.MonkeyPatch, sql: str) -> None:
     monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 200)  # the default
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(cost_config=TWO_STAGE)
     backend.upsert_chunks("c", _docs())
     hits, reads = _late_statements(backend, sql)
     assert len(reads) == 2, reads  # stage 1 + one full-row fetch (no separate stage 2)
@@ -476,7 +481,9 @@ def test_late_fallback_runs_two_statements(monkeypatch: pytest.MonkeyPatch, sql:
 
 @pytest.mark.parametrize("sql", LATE_QUERIES)
 def test_late_fallback_with_older_rows_runs_two_statements(sql: str) -> None:
-    backend = DuckDBBackend()  # postings path forced (min 0), but a NULL bm25_len row exists
+    backend = DuckDBBackend(
+        cost_config=TWO_STAGE
+    )  # postings path forced (min 0), but a NULL bm25_len row exists
     backend.upsert_chunks("c", _docs())
     for cat in ("hr", "eng"):  # one per filtered category, so every query has one
         old = _chunk(f"o_{cat}", f"o_{cat}", "연차 이월 재택 예전 행", cat)
@@ -500,7 +507,7 @@ def test_late_fallback_with_older_rows_runs_two_statements(sql: str) -> None:
 
 @pytest.mark.parametrize("sql", LATE_QUERIES)
 def test_late_postings_path_runs_three_statements(sql: str) -> None:
-    backend = DuckDBBackend()  # min 0: the postings path
+    backend = DuckDBBackend(cost_config=TWO_STAGE)  # min 0: the postings path
     backend.upsert_chunks("c", _docs())
     hits, reads = _late_statements(backend, sql)
     # stage 1, the postings lookup (skipped when no candidate has a query term), stage 2

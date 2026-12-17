@@ -177,6 +177,8 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
         ]
         if result.backend_sql:
             lines.append(f"Backend SQL:   {result.backend_sql}")
+        if result.backend_path:
+            lines.append(f"Backend path:  {result.backend_path}")
         lines.append("Steps:")
         for idx, step in enumerate(result.steps, start=1):
             meta_parts: list[str] = []

@@ -113,6 +113,9 @@ class ExplainResult:
     steps: tuple[ExplainStep, ...]
     total_ms: float | None = None
     result: ExecutableResult | None = None
+    # The backend's physical path for a search and why (e.g. "single scan (rows=200 <= 500)");
+    # None if the backend has no choice to make or does not report one.
+    backend_path: str | None = None
 
 
 ExecutionResult: TypeAlias = ExecutableResult | ExplainResult
@@ -722,12 +725,18 @@ class Engine:
         applied_rules: tuple[str, ...] = ()
         backend_sql: str | None = None
 
+        backend_path: str | None = None
+        explain_path = getattr(self.backend, "explain_path", None)  # optional (#59)
         if isinstance(inner, SelectPlan):
             applied_rules = inner.applied_rules
             backend_sql = self.backend.explain_sql(inner)
+            if explain_path is not None:
+                backend_path = explain_path(inner)
         elif isinstance(inner, AskPlan):
             applied_rules = inner.applied_rules
             backend_sql = self.backend.explain_sql(inner.context)
+            if explain_path is not None:
+                backend_path = explain_path(inner.context)
         elif isinstance(inner, DeletePlan):
             backend_sql = self.backend.explain_delete_sql(inner)
 
@@ -756,6 +765,7 @@ class Engine:
                 optimized=optimized,
                 applied_rules=applied_rules,
                 backend_sql=backend_sql,
+                backend_path=backend_path,
                 steps=tuple(planned_steps),
             )
 
@@ -768,6 +778,7 @@ class Engine:
             optimized=optimized,
             applied_rules=applied_rules,
             backend_sql=backend_sql,
+            backend_path=backend_path,
             steps=tuple(trace),
             total_ms=total_ms,
             result=exec_result,
