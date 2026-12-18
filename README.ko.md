@@ -150,6 +150,9 @@ EXPAND WINDOW 1;
 
 -- 메타데이터로 청크 삭제 (여기에는 검색 연산자를 쓸 수 없습니다).
 DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
+
+-- 큰 컬렉션에 근사(HNSW) 벡터 검색을 켭니다.
+CREATE VECTOR INDEX ON kb;
 ```
 
 | 기능 | 문법 | 설명 |
@@ -158,6 +161,7 @@ DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
 | 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
+| 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 메타데이터 필터가 없고 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에만 씁니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
 | 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -375,6 +379,7 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
 | Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 0.92 ms |
+| Vector Only + `CREATE VECTOR INDEX` | 1.00 | 1.00 | 1.24 ms |
 | BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 0.87 ms |
 | Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 1.20 ms |
 | Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 1.31 ms |
@@ -424,6 +429,34 @@ uv run python benchmarks/run_hard_eval.py --json-out hard_eval.json
 
 > **결과**: 리랭커는 Recall@1을 0.57~0.67에서 0.77로 올리며, 대부분 `hard_negative` 버킷(0.50~0.75 → 1.00)에서 나옵니다. 옵티마이저의 적응형 리랭킹은 리랭커 호출의 75%를 건너뛰고, 그 대가는 **ΔRecall@1 −0.036**(질의 1개: 키워드를 넣은 미끼 문서가 15% 격차 이상으로 1위가 되어, 고쳐 줄 리랭커가 생략됨), ΔRecall@3 0입니다. mock 프로바이더(어휘 feature hashing·겹침) 기준입니다. `paraphrase` 버킷은 의미 기반 임베더나 리랭커가 있어야 풀 수 있어 위 Overall 행에서 뺐고, `code_year`는 정확한 토큰 해싱이 `2025년`/`2026년`을 구분하므로 1.00으로 포화됩니다. 두 버킷은 실제 임베더·리랭커(`--provider ollama|openai`, `--reranker cohere|jina`) 평가용입니다.
 
+### 2d. 로컬 LLM 답변 품질 (`run_answer_eval.py`)
+
+위 검색 표들은 어떤 청크가 돌아오는지를 잽니다. `run_answer_eval.py`는 답변 자체를 잽니다. `run_hard_eval.py`와 같은 질문 28개를 같은 227개 청크 코퍼스에서 `ASK ... WITH CONTEXT (SELECT ...)`로 묻고, 답변에 정답 사실(gold fact)이 들어 있는지 규칙으로 확인합니다(LLM 채점 없음). 질문마다 같은 문서로 여덟 가지 조건에서 답하게 하므로, RAGSQL의 효과는 추측이 아니라 조건 간 차이로 드러납니다. 검색 조건은 모두 같은 `category = ...` 필터를 씁니다.
+
+```bash
+uv run python benchmarks/run_answer_eval.py --provider ollama --embed-model embeddinggemma --llm-model qwen3:8b
+```
+
+사실 재현율(답변에서 찾은 정답 사실의 비율), 임베딩 `embeddinggemma`, mock 리랭커, 모델마다 1회 실행:
+
+| 생성 모델 | A: 컨텍스트 없음 | B: 카테고리 전체 | C: 벡터 top 3 | D1: 키워드 | D2: 하이브리드 | D3: 하이브리드 RRF | D4: + 리랭크 | D5: + `EXPAND WINDOW 1` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| llama3.2:3b | 0.02 | 0.76 | 0.82 | 0.66 | 0.75 | 0.80 | 0.71 | 0.80 |
+| mistral-nemo | 0.05 | 0.79 | 0.86 | 0.70 | 0.85 | 0.84 | 0.82 | **0.89** |
+| gpt-oss:20b | 0.04 | 0.85 | 0.85 | 0.77 | 0.81 | 0.85 | 0.82 | **0.90** |
+| qwen3:8b | 0.03 | **0.95** | 0.90 | 0.77 | 0.88 | 0.88 | 0.86 | 0.93 |
+
+비용과 `multi_chunk` 버킷(답이 청크 2~3개에 걸친 질문):
+
+| 생성 모델 | 지연 B → D2 | `multi_chunk` D4 → D5 | 답할 수 없는 질문 8개에서 거절 비율 (B / D5) |
+| :--- | :---: | :---: | :---: |
+| llama3.2:3b | 0.66 s → 0.50 s | 0.25 → 0.65 | 0.50 / 0.50 |
+| mistral-nemo | 2.0 s → 1.2 s | 0.32 → 0.65 | 0.62 / 0.50 |
+| gpt-oss:20b | 5.2 s → 4.7 s | 0.50 → 0.85 | 1.00 / 0.88 |
+| qwen3:8b | 10.9 s → 8.4 s | 0.50 → 0.85 | 1.00 / 1.00 |
+
+> **결과**: 사실이 비공개 합성 코퍼스에만 있으므로, 컨텍스트가 없으면 모델은 거의 답하지 못합니다(0.02~0.05). 청크 3개를 검색해 주는 것은 카테고리 전체(B, 텍스트 17배)를 주는 것과 오차 범위 안에서 같고 더 빠릅니다. `multi_chunk` 답변을 살리는 것은 `EXPAND WINDOW 1`이며(위 모든 모델에서 +0.33~+0.40), 네 모델 중 셋에서 가장 좋은 검색 조건입니다. `KEYWORD MATCH`만 쓰는 조건이 가장 약하고(llama3.2:3b는 `paraphrase` 질문을 하나도 찾지 못함), `D2`와 `D3`는 구분되지 않습니다. "문서에 없다"고 말하는지는 모델 크기보다 모델 계열에 더 좌우되며, 거절 판정은 질문 8개에 대한 키워드 휴리스틱입니다. 질문 28개, 1회 실행이므로 약 0.05의 차이는 노이즈입니다. 로컬 모델 10개의 전체 결과는 #55에 있습니다.
+
 ### 3. 규모별 벤치마크 (Scale Benchmark: 1k / 10k / 50k 청크)
 
 ```bash
@@ -462,6 +495,23 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 | 50,000 | `KEYWORD MATCH` | 88.6 / 100.3 ms | 103.6 / 110.2 ms |
 | 50,000 | `HYBRID MATCH` | 112.1 / 124.4 ms | 118.4 / 127.6 ms |
 
+#### 벡터 인덱스 (`CREATE VECTOR INDEX`)
+
+`CREATE VECTOR INDEX ON <collection>`(#12)은 메타데이터 필터가 없고 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저의 후보 20개)에 근사 HNSW 인덱스(DuckDB `vss` 확장, 처음 쓸 때 설치)를 켭니다.
+- **동작.** HNSW 인덱스로 후보를 찾은 뒤 정확 검색과 같은 코사인으로 점수를 다시 매깁니다. 그래서 점수와 동점 순서는 같고, 어떤 행이 상위 k에 드는지만 근사입니다.
+- **정확 검색으로 남는 경우.** 필터가 있는 질의, `KEYWORD MATCH`, `HYBRID MATCH`, 모든 행을 읽는 검색(`LIMIT`도 `RERANK`도 없음)은 정확 경로를 그대로 씁니다.
+- **저장.** DuckDB의 HNSW 영속화가 실험 기능이라 인덱스는 `.duckdb` 파일에 쓰지 않습니다. 파일을 다시 열면 첫 검색 때 메모리에 새로 만듭니다.
+- **조정.** 탐색 폭은 `CostConfig(hnsw_ef_search=256)`으로 정합니다. DuckDB 기본값은 64지만, 256으로 올리면 어려운 무작위 벡터에서 recall@10이 0.70에서 0.96으로 오르고 시간은 10% 정도만 늡니다.
+
+실제 임베딩: `embeddinggemma`(768차원), 설치된 Python 패키지의 docstring 청크 10,000개, 넣지 않은 청크 50개를 질의로 써서 백엔드만 측정했습니다. 저장소에 없는 일회성 스크립트입니다. 지연 시간은 다른 작업이 없을 때 잰 값이며, Ollama가 아직 바쁠 때 잰 값은 34 / 8.5 ms로 비율(약 4배)은 같았습니다.
+
+| 행 수 | 정확 `SIMILAR TO` | HNSW | recall@10 / @20 | top-1 일치 | 인덱스 생성 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | – | – | 1.000 / 1.000 | 100% | 0.19 s |
+| 10,000 | 7.0 ms | 1.7 ms | 0.997 / 0.998 | ≥ 99.6% | 0.4 s |
+
+`run_scale.py`는 같은 비교를 mock 코퍼스로 출력합니다. mock 임베더의 희소 해시 벡터는 HNSW에 불리합니다. 대부분의 쌍이 코사인 0이라 그래프가 따라갈 단서가 거의 없습니다. 그래서 동점을 감안한 recall이 1k의 0.98에서 50k의 0.16까지 떨어집니다. 인덱스는 실제 임베딩과 함께 쓰세요. `run_eval.py`에서는 인덱스를 켜도 Recall@3과 MRR이 1.00으로 같습니다.
+
 50k에서 시간이 쓰이는 곳(행마다 질의 1개를 `cProfile`로 측정, `Engine.execute` 대비 비율. 프로파일러는 C보다 Python 쪽을 부풀려 보이게 합니다):
 
 | Search | Filter | DuckDB fetch | 결과 생성 (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | 기타 |
@@ -473,7 +523,7 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 | `HYBRID MATCH` | none | 56% | <1% | – | 5% | 39% |
 | `HYBRID MATCH` | postfilter | 16% | 49% | 24% | <1% | 11% |
 
-> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 하는 일은 계속 줄고 있습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). #43은 `SIMILAR TO`의 정렬과 `LIMIT`을 DuckDB로 내려보내고, #44(지연 구체화)는 `KEYWORD MATCH` / `HYBRID MATCH`가 `chunk_id`, 코사인 점수, 토큰 수만 스캔한 뒤 상위 k개의 전체 행만 가져오게 합니다. 둘 다 전체 스캔과 정확히 같은 행을 반환합니다. 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`는 118 / 383 / 395 ms(#24)에서 33 / 33 / 48 ms(#28)를 거쳐 **18 / 16 / 39 ms**가 되었습니다(#43: `SIMILAR TO` 31 → 18 ms, #44: `KEYWORD MATCH` / `HYBRID MATCH` 32 / 47 → 16 / 39 ms). 백엔드 prefilter는 15 / 13 / 23 ms에서 10 / 9 / 18 ms로, 흔한 단어 질의는 311 / 323 ms(#24)에서 89 / 112 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 #28 이전보다 약 20% 느립니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 세 가지입니다. `SIMILAR TO`는 이제 DuckDB 스캔과 코사인 계산이 거의 전부(50k에서 97%)이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다. 또 1k 백엔드 prefilter는 내려보낸 정렬과 추가 SQL 문장 때문에 작은 고정 비용을 냅니다(0.6 / 0.9 / 1.3 → 0.9 / 1.1 / 1.4 ms). 약 200행으로는 이 비용을 되찾지 못합니다. 규칙에는 크기 임계값을 두지 않았고, 크기에 따른 선택은 이후 통계 기반 옵티마이저에 맡깁니다.
+> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 하는 일은 계속 줄고 있습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). #43은 `SIMILAR TO`의 정렬과 `LIMIT`을 DuckDB로 내려보내고, #44(지연 구체화)는 `KEYWORD MATCH` / `HYBRID MATCH`가 `chunk_id`, 코사인 점수, 토큰 수만 스캔한 뒤 상위 k개의 전체 행만 가져오게 합니다. 둘 다 전체 스캔과 정확히 같은 행을 반환합니다. 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`는 118 / 383 / 395 ms(#24)에서 33 / 33 / 48 ms(#28)를 거쳐 **18 / 16 / 39 ms**가 되었습니다(#43: `SIMILAR TO` 31 → 18 ms, #44: `KEYWORD MATCH` / `HYBRID MATCH` 32 / 47 → 16 / 39 ms). 백엔드 prefilter는 15 / 13 / 23 ms에서 10 / 9 / 18 ms로, 흔한 단어 질의는 311 / 323 ms(#24)에서 89 / 112 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 #28 이전보다 약 20% 느립니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 세 가지입니다. `SIMILAR TO`는 이제 DuckDB 스캔과 코사인 계산이 거의 전부(50k에서 97%)이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다. 또 1k 백엔드 prefilter는 내려보낸 정렬과 추가 SQL 문장 때문에 작은 고정 비용을 냅니다(0.6 / 0.9 / 1.3 → 0.9 / 1.1 / 1.4 ms). 약 200행으로는 이 비용을 되찾지 못합니다. #59부터 DuckDB 백엔드는 컬렉션이 500행 이하면 대신 전체를 한 번에 스캔합니다(`CostConfig(single_scan_max_rows=500)`, mock 프로바이더로 잰 교차점). 결과 행은 같고, 작은 컬렉션의 백엔드 질의는 3~40% 빨라지며, 500행을 넘는 컬렉션은 이전과 똑같이 동작합니다. `EXPLAIN`은 이 선택을 `Backend path`로 보여 줍니다. 그 밖의 크기·선택도 기반 선택은 이후 통계 기반 옵티마이저에 맡깁니다.
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
