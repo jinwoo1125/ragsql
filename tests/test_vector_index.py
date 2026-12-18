@@ -162,6 +162,7 @@ def test_which_searches_use_the_index() -> None:
         "hnsw over-fetch (approximate, selectivity~0.500, candidates=20, rows=400)"
     )
     assert "CASE WHEN" not in backend.explain_sql(filtered)  # the index search is unfiltered
+    assert "chunk_id IN (SELECT chunk_id" in backend.explain_sql(filtered)
     forced = _backend(cost_config=FILTERED_ONLY)
     forced.set_vector_index("kb", True)
     assert forced.explain_path(filtered) == (
@@ -257,9 +258,14 @@ def test_filtered_search_uses_the_index_and_matches_exact_search(where: str, pat
     assert explained_path.endswith(", rows=600)")
     # DuckDB really answers it with the index: a shape it pushes into the table scan instead
     # would silently be a full scan under an "hnsw" label.
-    sql, params = duckdb_backend._ann_sql(plan, DIM, with_filter=path == "hnsw filtered")
     q = _queries(1)[0]
-    explained = backend._conn.execute("EXPLAIN " + sql, [*params, q, 10]).fetchall()
+    if path == "hnsw filtered":
+        sql, params = duckdb_backend._ann_sql(plan, DIM)
+        params = [*params, q, 10]
+    else:
+        sql, params = duckdb_backend._overfetch_sql(plan, DIM)
+        params = [q, 100, *params, q, 10]
+    explained = backend._conn.execute("EXPLAIN " + sql, params).fetchall()
     assert "Hnsw Index Scan" in "".join(str(r[1]) for r in explained), where
     matching = {
         h.chunk_id for h in exact_backend.query(_plan(f"SELECT * FROM kb WHERE {where} LIMIT 1000"))

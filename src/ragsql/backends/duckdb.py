@@ -207,6 +207,24 @@ def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[s
     return sql, params
 
 
+def _overfetch_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
+    """Stage 1 of an over-fetch search (#66): an unfiltered index search, then the filter.
+
+    The inner statement is the unfiltered HNSW top-N (bound as the first embedding and limit);
+    the filter and the top k are applied to those candidates in the shadow table, so only k
+    ids reach the rescoring. Params: embedding, N, the filter's params, embedding, k.
+    """
+    assert plan.metadata_filter is not None
+    inner = _ann_sql(plan, dim, with_filter=False)[0]
+    clause, params = _compile_predicate(plan.metadata_filter)
+    sql = (
+        f"SELECT chunk_id FROM {_vec_table(plan.collection)} "
+        f"WHERE chunk_id IN ({inner}) AND ({clause}) "
+        f"ORDER BY array_cosine_distance(e, CAST(? AS FLOAT[{dim}])) LIMIT ?"
+    )
+    return sql, params
+
+
 def _postings_rows(
     chunks: Sequence[tuple[str, str, str]],
 ) -> tuple[list[str], list[str], list[str], list[int], list[int]]:
@@ -1290,8 +1308,9 @@ class DuckDBBackend:
 
         The candidates are rescored with the same DOUBLE cosine the exact path uses and
         ordered by (score desc, rowid asc), so scores and tie order match exact search: only
-        which rows make the top k is approximate. Over-fetch (#66) applies the filter here,
-        on the main table, with the same compiled predicate as exact search.
+        which rows make the top k is approximate. Over-fetch (#66) applies the filter to the
+        unfiltered candidates in the shadow table, with the same compiled predicate as exact
+        search; fewer than k survivors rerun exactly.
         """
         dim, path, _, overfetch = route
         k = plan.candidate_limit
@@ -1302,40 +1321,28 @@ class DuckDBBackend:
             # A zero query vector scores every row 0: exact search keeps scan order.
             return None
         if path == "overfetch":
-            assert overfetch is not None and plan.metadata_filter is not None
-            sql, params = _ann_sql(plan, dim, with_filter=False)
-            limit = overfetch
+            sql, filter_params = _overfetch_sql(plan, dim)
+            params = [query_embedding, overfetch, *filter_params, query_embedding, k]
         else:
-            sql, params = _ann_sql(plan, dim)
-            limit = k
-        ids = [
-            str(r[0]) for r in self._conn.execute(sql, [*params, query_embedding, limit]).fetchall()
-        ]
+            sql, filter_params = _ann_sql(plan, dim)
+            params = [*filter_params, query_embedding, k]
+        ids = [str(r[0]) for r in self._conn.execute(sql, params).fetchall()]
         # Never return a short result. Without a filter, k rows exist unless the collection
         # is smaller. With one, how many rows match is unknown, so fewer than k candidates
         # always go to the exact path (which also returns a filter's every match when fewer
         # than k rows match).
         rows = self._row_count(plan.collection) or 0
-        if path == "filtered" and len(ids) < k or path == "hnsw" and len(ids) < min(k, rows):
+        if len(ids) < (min(k, rows) if path == "hnsw" else k):
             return None
-        where_sql, filter_params, limit_sql = "", [], ""
-        if path == "overfetch":
-            clause, filter_params = _compile_predicate(plan.metadata_filter)
-            where_sql = f" AND ({clause})"
-            limit_sql = " LIMIT ?"
-            filter_params = [*filter_params, k]
         table = f'"{_table_name(plan.collection)}"'
         scored = self._conn.execute(
             "SELECT chunk_id, doc_id, source, content, metadata, "
             "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
             "FROM (SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
             f"list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec FROM {table} "
-            f"WHERE chunk_id IN (SELECT unnest(?::VARCHAR[])){where_sql}) "
-            f"ORDER BY vec_score DESC, _rid ASC{limit_sql}",
-            [query_embedding, ids, *filter_params],
+            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) ORDER BY vec_score DESC, _rid ASC",
+            [query_embedding, ids],
         ).fetchall()
-        if path == "overfetch" and len(scored) < k:
-            return None  # too few candidates passed the filter: rerun exactly
         return [self._row_to_hit(r, score=float(r[5])) for r in scored]
 
     def explain_delete_sql(self, plan: DeletePlan) -> str:
@@ -1343,8 +1350,10 @@ class DuckDBBackend:
 
     def explain_sql(self, plan: SelectPlan) -> str:
         route = self._hnsw_route(plan)
+        if route is not None and route[1] == "overfetch":
+            return _overfetch_sql(plan, route[0])[0]
         if route is not None and route[1] != "exact":
-            return _ann_sql(plan, route[0], with_filter=route[1] != "overfetch")[0]
+            return _ann_sql(plan, route[0])[0]
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
