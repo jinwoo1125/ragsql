@@ -95,9 +95,8 @@ class CostConfig:
     On 50k real embeddings, over-fetch was about 2x (1.9-2.6x) faster than filtered HNSW
     from 50% down to 5% selectivity. Its recall@10 was 0.990-0.996, against 0.992-1.000 for
     filtered HNSW. At 1% selectivity, exact search beat filtered HNSW. A threshold above 1
-    turns that path
-    off. Whatever the path, a search that comes up short is rerun exactly, so results are
-    never short.
+    turns that path off. Whatever the path, a search that comes up short is rerun exactly,
+    so results are never short.
     """
 
     single_scan_max_rows: int = 500
