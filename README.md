@@ -499,11 +499,15 @@ A query whose terms appear in every distractor (`정기 회의 일정 공유`) m
 
 `CREATE VECTOR INDEX ON <collection>` (#12) turns on an approximate HNSW index (DuckDB's `vss` extension, installed on first use) for `SIMILAR TO` with a candidate limit (`LIMIT`, or the optimizer's 20 candidates for `RERANK` without `LIMIT`).
 - **How it works.** The HNSW index finds the candidates. They are then rescored with the same cosine as exact search, so scores and tie order match. Only which rows make the top k is approximate.
-- **Filters (#61).** A metadata filter is applied inside the index search, so filtered searches use the index too. The in-memory index table copies `doc_id`, `source` and `metadata`, and the filter is evaluated by the same rules as exact search. If the index returns fewer than k candidates, the search is rerun exactly, so results are never short. `EXPLAIN` shows `hnsw filtered (approximate, rows=N)`.
-- **Narrow filters gain little.** The narrower the filter, the less the index helps, while the prefilter makes exact search faster. At 50k rows it is 2.7× faster when the filter keeps 50% of the rows, 1.3× at 5%, and slower (0.8×) at 1% (table below). The index is still used whenever it is on; choosing by selectivity is left to the statistics-based optimizer.
+- **Filters (#61, #66).** Filtered searches use the index too. The in-memory index table copies `doc_id`, `source` and `metadata`, so the filter is evaluated by the same rules as exact search. Each search picks one of three paths from the filter's selectivity, estimated on a fixed 2,000-row sample that is redrawn after `INGEST` and `DELETE`:
+  - **Over-fetch** when the filter keeps at least 5% of the rows. An unfiltered index search returns about 2k / selectivity candidates (at most 2,000), and the filter keeps the best k of them.
+  - **Filtered HNSW** from 2% to 5%. The filter is applied inside the index search.
+  - **Exact search** below 2%, where the prefilter already makes exact search fast.
+  - Whichever path runs, a search that finds fewer than k rows is rerun exactly, so results are never short. `EXPLAIN` shows the path and the estimate, e.g. `hnsw over-fetch (approximate, selectivity~0.200, candidates=100, rows=N)`.
+- **Filters that avoid the query's neighbourhood.** Over-fetch assumes the filter's rows are spread like the rest. When they all lie far from the query, the over-fetched candidates contain too few of them and the search is rerun exactly, so it ends up slightly slower than exact search (the "far" rows below). Filtered HNSW stays faster there. The sample measures how many rows a filter keeps, not where they lie, so the path cannot be chosen by this.
 - **What stays exact.** Filters on `content`, postfilters (`optimize=False`), `KEYWORD MATCH`, `HYBRID MATCH`, and searches that read every row (no `LIMIT` and no `RERANK`) keep the exact paths.
 - **Storage.** The index is not written to the `.duckdb` file, because DuckDB's HNSW persistence is experimental. It is rebuilt in memory on the first search after a reopen.
-- **Tuning.** `CostConfig(hnsw_ef_search=256)` sets the search breadth. DuckDB's default is 64, but 256 lifted recall@10 on hard random vectors from 0.70 to 0.96 for about 10% more time.
+- **Tuning.** `CostConfig(hnsw_ef_search=256)` sets the search breadth. DuckDB's default is 64, but 256 lifted recall@10 on hard random vectors from 0.70 to 0.96 for about 10% more time. `hnsw_overfetch_min_selectivity=0.05`, `hnsw_filtered_min_selectivity=0.02` and `hnsw_overfetch_max_candidates=2000` set the filtered paths. A threshold above 1 turns that path off, e.g. `hnsw_overfetch_min_selectivity=2` for filtered HNSW only.
 
 Real embeddings: `embeddinggemma` (768-dim), 10,000 docstring chunks from installed Python packages, and 50 held-out chunks as queries, backend only. `benchmarks/run_vector_index.py --rows 10000` runs the same comparison. Latency is from a run with nothing else on the machine; a run while Ollama was still busy gave 34 / 8.5 ms, the same ratio of about 4×.
 
@@ -512,15 +516,30 @@ Real embeddings: `embeddinggemma` (768-dim), 10,000 docstring chunks from instal
 | 2,000 | – | – | 1.000 / 1.000 | 100% | 0.19 s |
 | 10,000 | 7.0 ms | 1.7 ms | 0.997 / 0.998 | ≥ 99.6% | 0.4 s |
 
-Filtered searches (#61), measured with `benchmarks/run_vector_index.py`: `embeddinggemma` (768-dim), 50,000 docstring chunks, 50 held-out queries × 3 repeats, `LIMIT 10`, backend only. Each chunk has `bucket = i % 100`, so `bucket < 20` keeps 20% of the rows. Index build 2.4 s.
+Filtered searches (#61, #66), measured with `benchmarks/run_vector_index.py`: `embeddinggemma` (768-dim), 50,000 docstring chunks, 50 held-out queries × 3 repeats, `LIMIT 10`, backend only. Index build 2.4 s, and an unfiltered search takes 1.8 ms against 26.7 ms exact (recall@10 0.996). Two kinds of filter:
+- **Random:** each chunk has `bucket = i % 100`, so `bucket < 20` keeps 20% of the rows regardless of meaning.
+- **Correlated:** each chunk is labelled with its most similar of 5, 20 or 100 anchor chunks. "Same" keeps the query's own cluster and "far" its least similar one. The rows kept are the mean over queries.
 
-| Filter | Rows kept | Exact | HNSW | Speedup | recall@10 | Same top-1 | Exact fallbacks |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | 100% | 27.3 ms | 1.8 ms | 15.2× | 0.998 | 100% | 0/150 |
-| `bucket < 50` | 50% | 23.0 ms | 8.4 ms | 2.7× | 0.998 | 100% | 0/150 |
-| `bucket < 20` | 20% | 16.8 ms | 8.3 ms | 2.0× | 1.000 | 100% | 0/150 |
-| `bucket < 5` | 5% | 14.1 ms | 10.8 ms | 1.3× | 1.000 | 100% | 0/150 |
-| `bucket < 1` | 1% | 13.9 ms | 18.5 ms | 0.8× | 1.000 | 100% | 0/150 |
+Each cell is average latency / recall@10. "Auto" is the default, with the path it took; the last two columns force one path through `CostConfig`.
+
+| Filter | Condition | Rows kept | Exact | Auto | Filtered HNSW | Over-fetch |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `bucket < 50` | random | 50% | 25.0 ms | 4.5 ms / 0.990 (over-fetch) | 10.4 ms / 0.992 | 4.5 ms / 0.990 |
+| `bucket < 20` | random | 20% | 19.3 ms | 4.0 ms / 0.990 (over-fetch) | 10.3 ms / 0.994 | 4.0 ms / 0.990 |
+| `bucket < 10` | random | 10% | 17.5 ms | 5.0 ms / 0.994 (over-fetch) | 11.2 ms / 0.998 | 5.0 ms / 0.994 |
+| `bucket < 5` | random | 5% | 16.7 ms | 6.6 ms / 0.994 (over-fetch) | 12.8 ms / 1.000 | 6.7 ms / 0.994 |
+| `bucket < 3` | random | 3% | 16.4 ms | 14.7 ms / 1.000 (filtered) | 14.8 ms / 1.000 | 6.9 ms / 0.994 |
+| `bucket < 1` | random | 1% | 16.5 ms | 16.5 ms / 1.000 (exact) | 20.1 ms / 1.000 | 13.3 ms / 1.000 |
+| 5 clusters | same | 21.6% | 20.0 ms | 4.6 ms / 0.990 (over-fetch) | 10.9 ms / 0.996 | 4.6 ms / 0.990 |
+| 5 clusters | far | 17.7% | 19.6 ms | 20.5 ms / 1.000 (over-fetch, 129/150 rerun) | 14.2 ms / 0.998 | 20.6 ms / 1.000 |
+| 20 clusters | same | 12.9% | 18.7 ms | 6.1 ms / 0.996 (mostly over-fetch) | 10.7 ms / 0.998 | 5.6 ms / 0.996 |
+| 20 clusters | far | 1.7% | 17.0 ms | 18.0 ms / 1.000 (mostly exact) | 21.9 ms / 1.000 | 27.4 ms / 1.000 |
+| 100 clusters | same | 1.4% | 16.3 ms | 15.7 ms / 1.000 (mostly exact) | 11.9 ms / 1.000 | 12.3 ms / 1.000 |
+| 100 clusters | far | 0.4% | 16.0 ms | 16.3 ms / 1.000 (mostly exact) | 23.4 ms / 1.000 | 29.6 ms / 1.000 |
+
+- **Random and same-cluster filters:** over-fetch is 2–4× faster than filtered HNSW, for recall 0.990–0.996 against 0.992–1.000.
+- **Below 2%:** exact search is as fast as anything that is safe for every filter.
+- **Index build is not deterministic:** recall moves by about ±0.005 between runs, for filtered HNSW and unfiltered search alike.
 
 `run_scale.py` prints the same comparison on its mock corpus. The mock embedder's sparse hash vectors are a hard case for HNSW: most pairs have cosine 0, so the graph has little to follow. There, recall falls from 0.98 at 1k to 0.16 at 50k, measured tie-aware. Use the index with real embeddings. `run_eval.py` keeps Recall@3 and MRR at 1.00 with the index on.
 
