@@ -161,7 +161,7 @@ CREATE VECTOR INDEX ON kb;
 | 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
-| 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 메타데이터 필터가 없고 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에만 씁니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
+| 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
 | 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -497,18 +497,30 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 
 #### 벡터 인덱스 (`CREATE VECTOR INDEX`)
 
-`CREATE VECTOR INDEX ON <collection>`(#12)은 메타데이터 필터가 없고 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저의 후보 20개)에 근사 HNSW 인덱스(DuckDB `vss` 확장, 처음 쓸 때 설치)를 켭니다.
+`CREATE VECTOR INDEX ON <collection>`(#12)은 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저의 후보 20개)에 근사 HNSW 인덱스(DuckDB `vss` 확장, 처음 쓸 때 설치)를 켭니다.
 - **동작.** HNSW 인덱스로 후보를 찾은 뒤 정확 검색과 같은 코사인으로 점수를 다시 매깁니다. 그래서 점수와 동점 순서는 같고, 어떤 행이 상위 k에 드는지만 근사입니다.
-- **정확 검색으로 남는 경우.** 필터가 있는 질의, `KEYWORD MATCH`, `HYBRID MATCH`, 모든 행을 읽는 검색(`LIMIT`도 `RERANK`도 없음)은 정확 경로를 그대로 씁니다.
+- **필터 (#61).** 메타데이터 필터는 인덱스 검색 안에서 함께 적용되므로 필터가 있는 검색도 인덱스를 씁니다. 메모리의 인덱스 테이블이 `doc_id`, `source`, `metadata`를 복사해 두고, 필터는 정확 검색과 같은 규칙으로 판정합니다. 인덱스가 k개보다 적은 후보를 돌려주면 정확 검색으로 다시 실행하므로 결과가 모자라지 않습니다. `EXPLAIN`에는 `hnsw filtered (approximate, rows=N)`로 나옵니다.
+- **좁은 필터는 이득이 작습니다.** 필터가 좁을수록 인덱스의 이득은 줄고, prefilter 덕분에 정확 검색은 빨라집니다. 5만 행에서 필터가 행의 50%를 남기면 2.7배, 5%면 1.3배 빨랐고, 1%에서는 오히려 느렸습니다(0.8배, 아래 표). 인덱스가 켜져 있으면 항상 쓰며, 선택도에 따른 자동 선택은 통계 기반 옵티마이저 작업으로 남깁니다.
+- **정확 검색으로 남는 경우.** `content` 필터, postfilter(`optimize=False`), `KEYWORD MATCH`, `HYBRID MATCH`, 모든 행을 읽는 검색(`LIMIT`도 `RERANK`도 없음)은 정확 경로를 그대로 씁니다.
 - **저장.** DuckDB의 HNSW 영속화가 실험 기능이라 인덱스는 `.duckdb` 파일에 쓰지 않습니다. 파일을 다시 열면 첫 검색 때 메모리에 새로 만듭니다.
 - **조정.** 탐색 폭은 `CostConfig(hnsw_ef_search=256)`으로 정합니다. DuckDB 기본값은 64지만, 256으로 올리면 어려운 무작위 벡터에서 recall@10이 0.70에서 0.96으로 오르고 시간은 10% 정도만 늡니다.
 
-실제 임베딩: `embeddinggemma`(768차원), 설치된 Python 패키지의 docstring 청크 10,000개, 넣지 않은 청크 50개를 질의로 써서 백엔드만 측정했습니다. 저장소에 없는 일회성 스크립트입니다. 지연 시간은 다른 작업이 없을 때 잰 값이며, Ollama가 아직 바쁠 때 잰 값은 34 / 8.5 ms로 비율(약 4배)은 같았습니다.
+실제 임베딩: `embeddinggemma`(768차원), 설치된 Python 패키지의 docstring 청크 10,000개, 넣지 않은 청크 50개를 질의로 써서 백엔드만 측정했습니다. `benchmarks/run_vector_index.py --rows 10000`으로 같은 비교를 할 수 있습니다. 지연 시간은 다른 작업이 없을 때 잰 값이며, Ollama가 아직 바쁠 때 잰 값은 34 / 8.5 ms로 비율(약 4배)은 같았습니다.
 
 | 행 수 | 정확 `SIMILAR TO` | HNSW | recall@10 / @20 | top-1 일치 | 인덱스 생성 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 2,000 | – | – | 1.000 / 1.000 | 100% | 0.19 s |
 | 10,000 | 7.0 ms | 1.7 ms | 0.997 / 0.998 | ≥ 99.6% | 0.4 s |
+
+필터가 있는 검색(#61)은 `benchmarks/run_vector_index.py`로 쟀습니다. `embeddinggemma`(768차원), docstring 청크 50,000개, 넣지 않은 질의 50개 × 3회, `LIMIT 10`, 백엔드만 측정했습니다. 청크마다 `bucket = i % 100`을 넣어 `bucket < 20`이 행의 20%를 남깁니다. 인덱스 생성 2.4초.
+
+| 필터 | 남는 행 | 정확 | HNSW | 속도 향상 | recall@10 | top-1 일치 | 정확 검색 재실행 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 없음 | 100% | 27.3 ms | 1.8 ms | 15.2× | 0.998 | 100% | 0/150 |
+| `bucket < 50` | 50% | 23.0 ms | 8.4 ms | 2.7× | 0.998 | 100% | 0/150 |
+| `bucket < 20` | 20% | 16.8 ms | 8.3 ms | 2.0× | 1.000 | 100% | 0/150 |
+| `bucket < 5` | 5% | 14.1 ms | 10.8 ms | 1.3× | 1.000 | 100% | 0/150 |
+| `bucket < 1` | 1% | 13.9 ms | 18.5 ms | 0.8× | 1.000 | 100% | 0/150 |
 
 `run_scale.py`는 같은 비교를 mock 코퍼스로 출력합니다. mock 임베더의 희소 해시 벡터는 HNSW에 불리합니다. 대부분의 쌍이 코사인 0이라 그래프가 따라갈 단서가 거의 없습니다. 그래서 동점을 감안한 recall이 1k의 0.98에서 50k의 0.16까지 떨어집니다. 인덱스는 실제 임베딩과 함께 쓰세요. `run_eval.py`에서는 인덱스를 켜도 Recall@3과 MRR이 1.00으로 같습니다.
 

@@ -46,8 +46,9 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
 - DELETE FROM <collection> [WHERE <metadata filters>]
   deletes matching chunks (all chunks without WHERE; search predicates are not allowed)
 - CREATE VECTOR INDEX ON <collection> / DROP VECTOR INDEX ON <collection>
-  turn an approximate HNSW index on or off: SIMILAR TO ... LIMIT without filters gets much
-  faster on large collections but may miss a few of the exact top rows
+  turn an approximate HNSW index on or off: SIMILAR TO ... LIMIT gets much faster on large
+  collections but may miss a few of the exact top rows; with a metadata filter it gains
+  less, and a very narrow filter (about 1% of rows) can be slower
 
 Strings use single quotes (escape a quote as ''). Example:
 SELECT source, content, SCORE() AS score FROM docs

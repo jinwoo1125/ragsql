@@ -51,6 +51,8 @@ _POSTINGS_DDL = (
 )
 # Columns of a full row, in the order _row_to_hit expects.
 _FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
+# The shadow table (#12) copies every column a prefilter may read except `content` (#61).
+_SHADOW_COLUMNS = "chunk_id, doc_id, source, metadata"
 # CREATE VECTOR INDEX (#12): an in-memory database holds one shadow table per indexed
 # collection, (chunk_id, doc_id, FLOAT[dim] embedding) with an HNSW index on it. It is never
 # written to the .duckdb file (DuckDB's HNSW persistence is experimental), so it is rebuilt
@@ -123,30 +125,49 @@ def _vec_table(collection: str) -> str:
     return f'{_VEC_DB}."vec_{_validate_ident(collection)}"'
 
 
+def _filter_columns(pred: Predicate) -> set[str]:
+    """Every column a metadata filter reads (built-in columns or metadata keys)."""
+    if isinstance(pred, BoolExpr):
+        return set().union(*(_filter_columns(p) for p in pred.operands))
+    if isinstance(pred, NotExpr):
+        return _filter_columns(pred.operand)
+    return {pred.column}
+
+
 def _uses_hnsw(plan: SelectPlan) -> bool:
-    """SIMILAR TO with a LIMIT and no metadata filter at all: the shape HNSW can answer.
+    """SIMILAR TO with a LIMIT: the shape HNSW can answer, with or without a prefilter (#61).
 
-    Filters keep the exact path: they read the collection table's metadata, which the
-    shadow table does not copy.
+    The shadow table copies `doc_id`, `source` and `metadata`, so a prefilter compiles against
+    it unchanged. Two filters keep the exact path: one that reads `content` (the text is not
+    copied) and a postfilter, which must see every row before the limit.
     """
-    return (
-        plan.search is not None
-        and plan.search.kind == "similar"
-        and plan.candidate_limit is not None
-        and plan.metadata_filter is None
-    )
+    if plan.search is None or plan.search.kind != "similar" or plan.candidate_limit is None:
+        return False
+    pred = plan.metadata_filter
+    if pred is None:
+        return True
+    return plan.filter_mode != "postfilter" and "content" not in _filter_columns(pred)
 
 
-def _ann_sql(plan: SelectPlan, dim: int) -> str:
+def _ann_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
     """Stage 1 of an HNSW search: the approximate top `candidate_limit` chunk_ids.
 
-    Params: the query embedding, then the limit. Selecting only chunk_id (not the distance)
-    keeps the statement in the shape DuckDB's HNSW optimizer rewrites into an index scan.
+    Returns the SQL and the filter's params; query() binds the query embedding and then the
+    limit after them. Selecting only chunk_id (not the distance) keeps the statement in the
+    shape DuckDB's HNSW optimizer rewrites into an index scan. The filter is wrapped in
+    CASE: DuckDB 2.0 pushes a bare conjunction (e.g. the `json_type(..) AND value = ?` of
+    a comparison) into the table scan, and the index scan is then not chosen at all.
     """
-    return (
-        f"SELECT chunk_id FROM {_vec_table(plan.collection)} "
+    where_sql = ""
+    params: list[Any] = []
+    if plan.metadata_filter is not None:
+        clause, params = _compile_predicate(plan.metadata_filter)
+        where_sql = f" WHERE CASE WHEN {clause} THEN TRUE ELSE FALSE END"
+    sql = (
+        f"SELECT chunk_id FROM {_vec_table(plan.collection)}{where_sql} "
         f"ORDER BY array_cosine_distance(e, CAST(? AS FLOAT[{dim}])) LIMIT ?"
     )
+    return sql, params
 
 
 def _postings_rows(
@@ -988,7 +1009,7 @@ class DuckDBBackend:
                     f"DELETE FROM {_vec_table(collection)} "
                     "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
                     f"INSERT INTO {_vec_table(collection)} "
-                    f"SELECT chunk_id, doc_id, CAST(embedding AS FLOAT[{dim}]) "
+                    f"SELECT {_SHADOW_COLUMNS}, CAST(embedding AS FLOAT[{dim}]) "
                     f'FROM "{tbl}" WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))',
                 ],
                 [doc_ids],
@@ -1139,7 +1160,7 @@ class DuckDBBackend:
         shadow = _vec_table(collection)
         self._conn.execute(f"DROP TABLE IF EXISTS {shadow}")
         self._conn.execute(
-            f"CREATE TABLE {shadow} AS SELECT chunk_id, doc_id, "
+            f"CREATE TABLE {shadow} AS SELECT {_SHADOW_COLUMNS}, "
             f'CAST(embedding AS FLOAT[{dim}]) AS e FROM "{_table_name(collection)}"'
         )
         self._conn.execute(
@@ -1177,13 +1198,15 @@ class DuckDBBackend:
         if not any(query_embedding) or not self._ensure_shadow(plan.collection):
             # A zero query vector scores every row 0: exact search keeps scan order.
             return None
-        ids = [
-            str(r[0])
-            for r in self._conn.execute(_ann_sql(plan, dim), [query_embedding, k]).fetchall()
-        ]
+        sql, params = _ann_sql(plan, dim)
+        ids = [str(r[0]) for r in self._conn.execute(sql, [*params, query_embedding, k]).fetchall()]
+        # Never return a short result. Without a filter, k rows exist unless the collection
+        # is smaller. With one, how many rows match is unknown, so fewer than k candidates
+        # always go to the exact path (which also returns a filter's every match when fewer
+        # than k rows match).
         rows = self._row_count(plan.collection) or 0
-        if len(ids) < min(k, rows):
-            return None  # the index returned too few rows: never return a short result
+        if len(ids) < (k if plan.metadata_filter is not None else min(k, rows)):
+            return None
         table = f'"{_table_name(plan.collection)}"'
         scored = self._conn.execute(
             "SELECT chunk_id, doc_id, source, content, metadata, "
@@ -1201,7 +1224,7 @@ class DuckDBBackend:
     def explain_sql(self, plan: SelectPlan) -> str:
         dim = self._hnsw_ready(plan)
         if dim is not None:
-            return _ann_sql(plan, dim)
+            return _ann_sql(plan, dim)[0]
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
@@ -1209,7 +1232,8 @@ class DuckDBBackend:
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
         if self._hnsw_ready(plan) is not None:
-            return f"hnsw (approximate, rows={self._row_count(plan.collection)})"
+            kind = "hnsw filtered" if plan.metadata_filter is not None else "hnsw"
+            return f"{kind} (approximate, rows={self._row_count(plan.collection)})"
         use_postings = self._uses_postings(plan)
         pushed = _pushes_down_topk(plan)
         if not (pushed or _late_materializes(plan, use_postings)):
