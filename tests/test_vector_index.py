@@ -1,0 +1,395 @@
+"""CREATE / DROP VECTOR INDEX (#12): an opt-in, in-memory HNSW index for SIMILAR TO ... LIMIT.
+
+HNSW is approximate, so these tests check what must hold regardless: the right number of
+rows, exact scores and order for the rows it returns, high recall on easy data, writes kept
+in sync, and the exact path everywhere the index does not apply.
+"""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from ragsql import Engine, PlanError, VectorIndexResult, build_plan, parse
+from ragsql.ast import VectorIndexStatement
+from ragsql.backends import ChunkRecord, CostConfig, DuckDBBackend, SearchHit
+from ragsql.cli import format_result
+from ragsql.engine import ExplainResult, QueryResult
+from ragsql.planner import DeletePlan, SelectPlan, VectorIndexPlan
+from ragsql.providers import MockEmbeddingProvider
+
+
+def _vss_available() -> bool:
+    con = duckdb.connect()
+    try:
+        try:
+            con.execute("LOAD vss")
+        except duckdb.Error:
+            con.execute("INSTALL vss")
+            con.execute("LOAD vss")
+        return True
+    except duckdb.Error:
+        return False
+    finally:
+        con.close()
+
+
+needs_vss = pytest.mark.skipif(not _vss_available(), reason="DuckDB vss extension unavailable")
+
+DIM = 16
+N_CLUSTERS = 8
+
+
+def _vectors(n: int, seed: int = 7) -> list[tuple[float, ...]]:
+    """Well-separated clusters: easy data on which HNSW should find nearly every neighbour."""
+    rng = random.Random(seed)
+    centers = [[rng.gauss(0, 1) for _ in range(DIM)] for _ in range(N_CLUSTERS)]
+    return [tuple(c + 0.3 * rng.gauss(0, 1) for c in centers[i % N_CLUSTERS]) for i in range(n)]
+
+
+def _chunks(n: int = 400) -> list[ChunkRecord]:
+    return [
+        ChunkRecord(
+            f"c{i:04d}",
+            f"d{i // 4:03d}",  # four chunks per document
+            f"d{i // 4:03d}.md",
+            f"chunk {i}",
+            vec,
+            {"category": ("hr", "eng")[i % 2]},
+        )
+        for i, vec in enumerate(_vectors(n))
+    ]
+
+
+def _plan(sql: str, *, optimize: bool = True) -> SelectPlan:
+    plan = build_plan(parse(sql), optimize=optimize)
+    assert isinstance(plan, SelectPlan)
+    return plan
+
+
+def _similar(k: int, where: str = "") -> SelectPlan:
+    extra = f"{where} AND " if where else ""
+    return _plan(f"SELECT * FROM kb WHERE {extra}content SIMILAR TO 'q' LIMIT {k}")
+
+
+def _ids(hits: list[SearchHit]) -> list[str]:
+    return [h.chunk_id for h in hits]
+
+
+def _backend(path: str = ":memory:", n: int = 400) -> DuckDBBackend:
+    backend = DuckDBBackend(path)
+    backend.upsert_chunks("kb", _chunks(n))
+    return backend
+
+
+def _queries(count: int = 10) -> list[list[float]]:
+    return [list(v) for v in _vectors(count, seed=99)]
+
+
+# --- syntax -----------------------------------------------------------------------------
+
+
+def test_parse_and_plan() -> None:
+    assert parse("CREATE VECTOR INDEX ON KB;") == VectorIndexStatement("KB", create=True)
+    assert parse("drop vector index on kb") == VectorIndexStatement("kb", create=False)
+    assert build_plan(parse("Create Vector Index On Docs")) == VectorIndexPlan("docs", True)
+    # The new keywords stay usable as names.
+    plan = _plan("SELECT * FROM vector WHERE index = 1 AND on = 'x'")
+    assert plan.collection == "vector"
+    assert build_plan(parse("DROP COLLECTION vector")).collection == "vector"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "sql", ["CREATE VECTOR INDEX kb", "CREATE INDEX ON kb", "DROP VECTOR INDEX ON", "CREATE kb"]
+)
+def test_malformed_statements_are_syntax_errors(sql: str) -> None:
+    with pytest.raises(ValueError, match="Syntax error"):
+        parse(sql)
+
+
+# --- backend ----------------------------------------------------------------------------
+
+
+@needs_vss
+def test_hnsw_returns_k_rows_with_exact_scores_and_high_recall() -> None:
+    backend = _backend()
+    exact = {k: [backend.query(_similar(k), q) for q in _queries()] for k in (1, 10, 50)}
+    assert backend.set_vector_index("kb", True) is True
+    found = total = 0
+    for k, per_query in exact.items():
+        for q, ex in zip(_queries(), per_query, strict=True):
+            hits = backend.query(_similar(k), q)
+            assert len(hits) == k
+            scores = [h.score for h in hits]
+            assert scores == sorted(scores, reverse=True)
+            exact_score = {h.chunk_id: h.score for h in backend_exact_all(backend, q)}
+            for h in hits:  # rescored with the exact (DOUBLE) cosine
+                assert h.score == exact_score[h.chunk_id]
+                assert h.content and h.metadata["category"] in ("hr", "eng")
+            found += len(set(_ids(hits)) & set(_ids(ex)))
+            total += k
+    assert found / total >= 0.95
+
+
+def backend_exact_all(backend: DuckDBBackend, q: list[float]) -> list[SearchHit]:
+    """Every row scored exactly (no LIMIT, so never the HNSW path)."""
+    return backend.query(_plan("SELECT * FROM kb WHERE content SIMILAR TO 'q'"), q)
+
+
+@needs_vss
+def test_a_stored_vector_finds_itself_first() -> None:
+    backend = _backend()
+    backend.set_vector_index("kb", True)
+    for chunk in _chunks()[::37]:
+        hits = backend.query(_similar(5), list(chunk.embedding))
+        assert hits[0].chunk_id == chunk.chunk_id
+
+
+@needs_vss
+def test_only_unfiltered_similar_with_a_limit_uses_the_index() -> None:
+    backend = _backend()
+    backend.set_vector_index("kb", True)
+    assert backend.explain_path(_similar(5)) == "hnsw (approximate, rows=400)"
+    assert "array_cosine_distance" in backend.explain_sql(_similar(5))
+    q = _queries(1)[0]
+    exact_backend = _backend()
+    for plan in (
+        _similar(5, where="category = 'hr'"),  # prefilter
+        _plan(
+            "SELECT * FROM kb WHERE category = 'hr' AND content SIMILAR TO 'q' LIMIT 5",
+            optimize=False,  # postfilter
+        ),
+        _plan("SELECT * FROM kb WHERE content SIMILAR TO 'q'"),  # no candidate limit
+        _plan("SELECT * FROM kb WHERE content HYBRID MATCH 'chunk' LIMIT 5"),
+    ):
+        path = backend.explain_path(plan)
+        assert path is None or not path.startswith("hnsw"), path
+        assert "array_cosine_distance" not in backend.explain_sql(plan)
+        assert backend.query(plan, q) == exact_backend.query(plan, q)
+    # RERANK without LIMIT: the optimizer's 20 candidates are a limit too.
+    rerank = _plan("SELECT * FROM kb WHERE content SIMILAR TO 'q' RERANK TOP 3")
+    assert rerank.candidate_limit == 20
+    assert backend.explain_path(rerank) == "hnsw (approximate, rows=400)"
+    assert len(backend.query(rerank, q)) == 20
+    keyword = _plan("SELECT * FROM kb WHERE content KEYWORD MATCH 'chunk' LIMIT 5")
+    assert backend.query(keyword) == exact_backend.query(keyword)
+
+
+@needs_vss
+def test_a_zero_query_vector_falls_back_to_exact_scan_order() -> None:
+    backend = _backend()
+    exact = backend.query(_similar(5), [0.0] * DIM)
+    backend.set_vector_index("kb", True)
+    assert backend.query(_similar(5), [0.0] * DIM) == exact
+
+
+@needs_vss
+def test_dropping_the_index_restores_exact_results() -> None:
+    backend = _backend()
+    q = _queries(1)[0]
+    exact = backend.query(_similar(20), q)
+    backend.set_vector_index("kb", True)
+    assert backend.set_vector_index("kb", True) is False  # already on
+    assert backend.set_vector_index("kb", False) is True
+    assert backend.set_vector_index("kb", False) is False  # already off
+    assert backend.explain_path(_similar(20)) == "single scan (rows=400 <= 500)"
+    assert backend.query(_similar(20), q) == exact
+    assert not backend.has_vector_index("kb")
+
+
+@needs_vss
+def test_writes_keep_the_index_in_sync() -> None:
+    backend = _backend()
+    backend.set_vector_index("kb", True)
+    target = [5.0] * DIM
+
+    # INGEST: a re-ingested document replaces its chunks, embeddings included.
+    moved = ChunkRecord("c0001", "d000", "d000.md", "moved", tuple(target), {"category": "hr"})
+    backend.upsert_chunks("kb", [moved])
+    hits = backend.query(_similar(3), target)
+    assert hits[0].chunk_id == "c0001" and hits[0].content == "moved"
+    assert not {"c0000", "c0002", "c0003"} & set(_ids(backend.query(_similar(400), target)))
+
+    # DELETE with a metadata filter: none of the deleted chunks can come back.
+    backend.delete_chunks(
+        DeletePlan("kb", _plan("SELECT * FROM kb WHERE category = 'eng'").metadata_filter)
+    )
+    for q in _queries():
+        assert all(h.metadata["category"] == "hr" for h in backend.query(_similar(10), q))
+    assert backend.explain_path(_similar(3)) == "hnsw (approximate, rows=199)"
+
+    # A re-read document that produced no chunks (an emptied file) leaves the index too,
+    # without a rebuild.
+    backend.upsert_chunks("kb", [], replace_doc_ids=["d000"])
+    assert "kb" in backend._vec_built
+    assert "c0001" not in _ids(backend.query(_similar(400), target))
+
+    # DELETE everything, then ingest again.
+    backend.delete_chunks(DeletePlan("kb"))
+    assert backend.query(_similar(3), target) == []
+    backend.upsert_chunks("kb", [moved])
+    assert _ids(backend.query(_similar(3), target)) == ["c0001"]
+
+
+@needs_vss
+def test_drop_collection_forgets_the_index() -> None:
+    backend = _backend()
+    backend.set_vector_index("kb", True)
+    assert backend.drop_collection("kb")
+    backend.upsert_chunks("kb", _chunks(20))
+    assert not backend.has_vector_index("kb")
+    path = backend.explain_path(_similar(3))
+    assert path is None or not path.startswith("hnsw")
+
+
+@needs_vss
+def test_the_setting_survives_a_reopen_and_the_index_is_rebuilt(tmp_path: Path) -> None:
+    db = str(tmp_path / "kb.duckdb")
+    backend = _backend(db)
+    backend.set_vector_index("kb", True)
+    q = _queries(1)[0]
+    before = backend.query(_similar(10), q)
+    backend.close()
+
+    reopened = DuckDBBackend(db)
+    assert reopened.has_vector_index("kb")
+    assert reopened.explain_path(_similar(10)) == "hnsw (approximate, rows=400)"
+    after = _ids(reopened.query(_similar(10), q))
+    # A rebuilt graph may differ (HNSW builds are not guaranteed to be deterministic).
+    assert after[0] == before[0].chunk_id and len(set(after) & set(_ids(before))) >= 8
+    # The index is never written to the file: a plain connection opens it without vss.
+    reopened.close()
+    plain = duckdb.connect(db)
+    assert plain.execute('SELECT COUNT(*) FROM "col_kb"').fetchone() == (400,)
+    plain.close()
+
+
+@needs_vss
+def test_an_empty_collection_can_be_indexed() -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("kb", [])
+    assert backend.set_vector_index("kb", True)
+    backend.upsert_chunks("kb", _chunks(10))  # the dimension is known only now
+    assert backend.explain_path(_similar(3)) == "hnsw (approximate, rows=10)"
+    assert len(backend.query(_similar(3), _queries(1)[0])) == 3
+
+
+def test_a_missing_collection_is_an_error() -> None:
+    with pytest.raises(KeyError, match="does not exist"):
+        DuckDBBackend().set_vector_index("nope", True)
+
+
+def test_without_vss_create_fails_and_an_existing_index_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _backend()
+
+    def broken(self: DuckDBBackend) -> bool:
+        self._vss_ok, self._vss_error = False, "IOException: offline"
+        return False
+
+    monkeypatch.setattr(DuckDBBackend, "_load_vss", broken)
+    with pytest.raises(ValueError, match="vss extension.*offline"):
+        backend.set_vector_index("kb", True)
+    assert not backend.has_vector_index("kb")
+
+    # A file whose index was turned on elsewhere: exact search, never an error.
+    backend._conn.execute("UPDATE _ragsql_collections SET vector_index = TRUE")
+    backend._cached_flags.clear()
+    q = _queries(1)[0]
+    assert backend.explain_path(_similar(5)) == "single scan (rows=400 <= 500)"
+    assert backend.query(_similar(5), q) == _backend().query(_similar(5), q)
+    assert backend.set_vector_index("kb", False) is True  # turning it off needs no vss
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "64"])
+def test_cost_config_rejects_bad_ef_search(bad: object) -> None:
+    with pytest.raises(ValueError, match="hnsw_ef_search"):
+        CostConfig(hnsw_ef_search=bad)  # type: ignore[arg-type]
+
+
+# --- engine and CLI ---------------------------------------------------------------------
+
+EMB = MockEmbeddingProvider(dim=32)
+
+
+def _engine() -> Engine:
+    backend = DuckDBBackend()
+    texts = [f"정기 회의 {i} 연차 이월 안내" if i % 3 == 0 else f"보안 점검 {i}" for i in range(60)]
+    vecs = EMB.embed(texts)
+    backend.upsert_chunks(
+        "kb",
+        [
+            ChunkRecord(f"c{i:02d}", f"d{i}", f"d{i}.md", t, v)
+            for i, (t, v) in enumerate(zip(texts, vecs, strict=True))
+        ],
+    )
+    return Engine(backend=backend, embedder=EMB)
+
+
+@needs_vss
+def test_engine_statements_results_and_messages() -> None:
+    engine = _engine()
+    first = engine.execute("CREATE VECTOR INDEX ON kb")
+    assert first == VectorIndexResult("kb", create=True, changed=True)
+    assert "Created vector index on 'kb'" in format_result(first)
+    again = engine.execute("CREATE VECTOR INDEX ON kb")
+    assert format_result(again) == "Vector index on 'kb' already exists."
+    res = engine.execute("SELECT chunk_id FROM kb WHERE content SIMILAR TO '연차' LIMIT 3")
+    assert isinstance(res, QueryResult) and len(res.rows) == 3
+    dropped = engine.execute("DROP VECTOR INDEX ON kb")
+    assert "vector search is exact again" in format_result(dropped)
+    assert format_result(engine.execute("DROP VECTOR INDEX ON kb")) == (
+        "Collection 'kb' has no vector index."
+    )
+    with pytest.raises(KeyError):
+        engine.execute("CREATE VECTOR INDEX ON missing")
+
+
+@needs_vss
+def test_explain_shows_the_step_and_does_not_run_it() -> None:
+    engine = _engine()
+    res = engine.execute("EXPLAIN CREATE VECTOR INDEX ON kb")
+    assert isinstance(res, ExplainResult)
+    assert [(s.name, s.detail) for s in res.steps] == [("CreateVectorIndex", "collection=kb")]
+    assert not engine.backend.has_vector_index("kb")  # type: ignore[attr-defined]
+    res = engine.execute("EXPLAIN ANALYZE CREATE VECTOR INDEX ON kb")
+    assert isinstance(res, ExplainResult) and res.steps[0].duration_ms is not None
+    assert engine.backend.has_vector_index("kb")  # type: ignore[attr-defined]
+    search = engine.execute("EXPLAIN SELECT * FROM kb WHERE content SIMILAR TO '연차' LIMIT 3")
+    assert isinstance(search, ExplainResult)
+    assert search.backend_path == "hnsw (approximate, rows=60)"
+    assert "Backend path:  hnsw (approximate, rows=60)" in format_result(search)
+    drop = engine.execute("EXPLAIN DROP VECTOR INDEX ON kb")
+    assert isinstance(drop, ExplainResult) and drop.steps[0].name == "DropVectorIndex"
+
+
+@needs_vss
+def test_index_changes_drop_cached_results() -> None:
+    engine = _engine()
+    sql = "SELECT chunk_id FROM kb WHERE content SIMILAR TO '연차' LIMIT 3"
+    engine.execute(sql)
+    calls: list[str] = []
+    original = engine._cache.invalidate_collection
+    engine._cache.invalidate_collection = lambda c: (calls.append(c), original(c))[1]  # type: ignore[method-assign]
+    engine.execute("CREATE VECTOR INDEX ON kb")
+    engine.execute("DROP VECTOR INDEX ON kb")
+    assert calls == ["kb", "kb"]
+
+
+def test_a_backend_without_vector_indexes_is_a_plan_error() -> None:
+    inner = DuckDBBackend()
+    inner.upsert_chunks("kb", [])
+
+    class NoIndex:
+        def __getattr__(self, name: str) -> object:
+            if name == "set_vector_index":
+                raise AttributeError(name)
+            return getattr(inner, name)
+
+    engine = Engine(backend=NoIndex(), embedder=EMB)  # type: ignore[arg-type]
+    with pytest.raises(PlanError, match="does not support vector indexes"):
+        engine.execute("CREATE VECTOR INDEX ON kb")

@@ -24,8 +24,10 @@ from ragsql.planner import (
     ExecutablePlan,
     ExplainPlan,
     IngestPlan,
+    PlanError,
     SelectPlan,
     ShowCollectionsPlan,
+    VectorIndexPlan,
     build_plan,
 )
 from ragsql.providers import (
@@ -99,8 +101,23 @@ class DeleteResult:
     deleted_chunks: int
 
 
+@dataclass(frozen=True)
+class VectorIndexResult:
+    """CREATE / DROP VECTOR INDEX; `changed` is False if it was already on (or off)."""
+
+    collection: str
+    create: bool
+    changed: bool
+
+
 ExecutableResult: TypeAlias = (
-    IngestResult | QueryResult | AskResult | CollectionsResult | DropResult | DeleteResult
+    IngestResult
+    | QueryResult
+    | AskResult
+    | CollectionsResult
+    | DropResult
+    | DeleteResult
+    | VectorIndexResult
 )
 
 
@@ -281,6 +298,26 @@ class Engine:
                     )
                 )
             return DeleteResult(collection=plan.collection, deleted_chunks=deleted)
+
+        if isinstance(plan, VectorIndexPlan):
+            t0 = time.perf_counter()
+            set_index = getattr(self.backend, "set_vector_index", None)  # optional (#12)
+            if set_index is None:
+                raise PlanError(f"{type(self.backend).__name__} does not support vector indexes")
+            changed = bool(set_index(plan.collection, plan.create))
+            # Approximate search can return other rows than the exact one: drop cached results.
+            self._cache.invalidate_collection(plan.collection)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name=_vector_index_step(plan),
+                        detail=f"collection={plan.collection}",
+                        duration_ms=_elapsed_ms(t0),
+                    )
+                )
+            return VectorIndexResult(
+                collection=plan.collection, create=plan.create, changed=changed
+            )
 
         if isinstance(plan, IngestPlan):
             return self._execute_ingest(plan, trace=trace)
@@ -804,6 +841,10 @@ def _order_by_detail(plan: SelectPlan) -> str:
     return f"{name} {plan.order_by.direction}"
 
 
+def _vector_index_step(plan: VectorIndexPlan) -> str:
+    return "CreateVectorIndex" if plan.create else "DropVectorIndex"
+
+
 def _delete_detail(plan: DeletePlan) -> str:
     scope = "all chunks" if plan.metadata_filter is None else "metadata filter"
     return f"collection={plan.collection}, where={scope}"
@@ -945,6 +986,8 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         return [ExplainStep(name="DropCollection", detail=f"collection={plan.collection}")]
     if isinstance(plan, DeletePlan):
         return [ExplainStep(name="DeleteChunks", detail=_delete_detail(plan))]
+    if isinstance(plan, VectorIndexPlan):
+        return [ExplainStep(name=_vector_index_step(plan), detail=f"collection={plan.collection}")]
     if isinstance(plan, IngestPlan):
         return [
             ExplainStep(

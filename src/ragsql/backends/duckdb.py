@@ -51,6 +51,11 @@ _POSTINGS_DDL = (
 )
 # Columns of a full row, in the order _row_to_hit expects.
 _FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
+# CREATE VECTOR INDEX (#12): an in-memory database holds one shadow table per indexed
+# collection, (chunk_id, doc_id, FLOAT[dim] embedding) with an HNSW index on it. It is never
+# written to the .duckdb file (DuckDB's HNSW persistence is experimental), so it is rebuilt
+# from the collection table on first use after the file is opened.
+_VEC_DB = "ragsql_vec"
 
 
 @dataclass(frozen=True)
@@ -64,14 +69,22 @@ class CostConfig:
     the extra sort or statement (measured with mock providers in #59). The count is the whole
     collection's, even with a metadata filter, so a filter can only make this conservative.
     0 always takes the two-stage paths, as before #59.
+
+    `hnsw_ef_search`: how many candidates an HNSW search (CREATE VECTOR INDEX, #12) keeps
+    while walking the graph. DuckDB's default is 64; 256 lifted recall@10 on hard random
+    vectors from 0.70 to 0.96 for about 10% more time, so it is the default here.
     """
 
     single_scan_max_rows: int = 500
+    hnsw_ef_search: int = 256
 
     def __post_init__(self) -> None:
         if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
             got = self.single_scan_max_rows
             raise ValueError(f"single_scan_max_rows must be a non-negative int, got {got!r}")
+        if type(self.hnsw_ef_search) is not int or self.hnsw_ef_search < 1:
+            got = self.hnsw_ef_search
+            raise ValueError(f"hnsw_ef_search must be a positive int, got {got!r}")
 
 
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
@@ -104,6 +117,36 @@ def _table_name(collection: str) -> str:
 def _postings_table(collection: str) -> str:
     # A prefix no collection table can have: `col_*` never starts with `bm25_`.
     return f"bm25_{_validate_ident(collection)}"
+
+
+def _vec_table(collection: str) -> str:
+    return f'{_VEC_DB}."vec_{_validate_ident(collection)}"'
+
+
+def _uses_hnsw(plan: SelectPlan) -> bool:
+    """SIMILAR TO with a LIMIT and no metadata filter at all: the shape HNSW can answer.
+
+    Filters keep the exact path: they read the collection table's metadata, which the
+    shadow table does not copy.
+    """
+    return (
+        plan.search is not None
+        and plan.search.kind == "similar"
+        and plan.candidate_limit is not None
+        and plan.metadata_filter is None
+    )
+
+
+def _ann_sql(plan: SelectPlan, dim: int) -> str:
+    """Stage 1 of an HNSW search: the approximate top `candidate_limit` chunk_ids.
+
+    Params: the query embedding, then the limit. Selecting only chunk_id (not the distance)
+    keeps the statement in the shape DuckDB's HNSW optimizer rewrites into an index scan.
+    """
+    return (
+        f"SELECT chunk_id FROM {_vec_table(plan.collection)} "
+        f"ORDER BY array_cosine_distance(e, CAST(? AS FLOAT[{dim}])) LIMIT ?"
+    )
 
 
 def _postings_rows(
@@ -698,6 +741,15 @@ class DuckDBBackend:
         self._conn.execute(
             f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS bm25_version INTEGER'
         )
+        self._conn.execute(
+            f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS vector_index BOOLEAN'
+        )
+        # CREATE VECTOR INDEX state: whether vss loaded (None: not tried yet), why not, and
+        # the collections whose shadow table is built and in sync in this process.
+        self._vss_ok: bool | None = None
+        self._vss_error = ""
+        self._vec_built: set[str] = set()
+        self._cached_flags: dict[str, bool] = {}  # vector_index per collection
         # Collection tables written before EXPAND WINDOW lack chunk_index. Migrate them here,
         # not on the next upsert, so an older file can be queried right away; their NULL
         # chunk_index falls back to rowid order.
@@ -927,6 +979,20 @@ class DuckDBBackend:
         except BaseException:
             self._conn.rollback()
             raise
+        dim = self.collection_embed_dim(collection)  # embed_dim is None without new chunks
+        if collection in self._vec_built and dim is not None:
+            # After the commit: one transaction cannot write to two databases.
+            self._sync_shadow(
+                collection,
+                [
+                    f"DELETE FROM {_vec_table(collection)} "
+                    "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
+                    f"INSERT INTO {_vec_table(collection)} "
+                    f"SELECT chunk_id, doc_id, CAST(embedding AS FLOAT[{dim}]) "
+                    f'FROM "{tbl}" WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))',
+                ],
+                [doc_ids],
+            )
         return len(rows)
 
     def show_collections(self) -> list[CollectionInfo]:
@@ -948,6 +1014,7 @@ class DuckDBBackend:
         self._row_counts.pop(collection, None)
         if not self._collection_exists(collection):
             return False
+        self._drop_shadow(collection)
         tbl = _table_name(collection)
         self._conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
         self._conn.execute(f'DROP TABLE IF EXISTS "{_postings_table(collection)}"')
@@ -980,18 +1047,169 @@ class DuckDBBackend:
         except BaseException:
             self._conn.rollback()
             raise
+        if plan.collection in self._vec_built:
+            # The shadow table has no metadata to filter on: drop whatever left the collection.
+            table = _table_name(plan.collection)
+            self._sync_shadow(
+                plan.collection,
+                [
+                    f'DELETE FROM {_vec_table(plan.collection)} WHERE (chunk_id COLLATE "binary") '
+                    f'NOT IN (SELECT (chunk_id COLLATE "binary") FROM "{table}")'
+                ],
+                [],
+            )
         return int(row[0]) if row else 0
+
+    # --- CREATE / DROP VECTOR INDEX (#12) ---
+
+    def set_vector_index(self, collection: str, enabled: bool) -> bool:
+        """Turn the collection's HNSW index on or off; False if it already was.
+
+        The setting is stored in the file; the index itself lives in memory and is built here
+        (or, after a reopen, on the first search that can use it).
+        """
+        if not self._collection_exists(collection):
+            raise KeyError(f"Collection '{collection}' does not exist")
+        if enabled and not self._load_vss():
+            raise ValueError(
+                "CREATE VECTOR INDEX needs DuckDB's vss extension, which could not be loaded: "
+                f"{self._vss_error}"
+            )
+        if self._vector_index_on(collection) == enabled:
+            return False
+        self._conn.execute(
+            f'UPDATE "{_REGISTRY_TABLE}" SET vector_index = ? WHERE name = ?',
+            [enabled, collection],
+        )
+        self._drop_shadow(collection)
+        self._cached_flags.pop(collection, None)
+        if enabled:
+            self._ensure_shadow(collection)
+        return True
+
+    def has_vector_index(self, collection: str) -> bool:
+        """True if CREATE VECTOR INDEX is on for the collection (False if it does not exist)."""
+        return self._vector_index_on(collection)
+
+    def _vector_index_on(self, collection: str) -> bool:
+        if collection in self._cached_flags:
+            return self._cached_flags[collection]
+        _validate_ident(collection)
+        row = self._conn.execute(
+            f'SELECT vector_index FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+        ).fetchone()
+        on = bool(row and row[0])
+        if row is not None:
+            self._cached_flags[collection] = on
+        return on
+
+    def _load_vss(self) -> bool:
+        """Load (installing on first use) DuckDB's vss extension once per connection."""
+        if self._vss_ok is None:
+            try:
+                try:
+                    self._conn.execute("LOAD vss")
+                except duckdb.Error:
+                    self._conn.execute("INSTALL vss")
+                    self._conn.execute("LOAD vss")
+                self._conn.execute(f"ATTACH IF NOT EXISTS ':memory:' AS {_VEC_DB}")
+                self._conn.execute(f"SET hnsw_ef_search = {self.cost_config.hnsw_ef_search}")
+                self._vss_ok = True
+            except duckdb.Error as exc:
+                self._vss_ok = False
+                self._vss_error = f"{type(exc).__name__}: {exc}"
+        return self._vss_ok
+
+    def _hnsw_ready(self, plan: SelectPlan) -> int | None:
+        """The embedding dimension if this search runs on the HNSW index, else None."""
+        if not _uses_hnsw(plan) or not self._vector_index_on(plan.collection):
+            return None
+        dim = self.collection_embed_dim(plan.collection)
+        if dim is None or not self._load_vss():
+            return None  # nothing ingested yet, or vss is gone: exact search
+        return dim
+
+    def _ensure_shadow(self, collection: str) -> bool:
+        """Build the shadow table and its HNSW index unless they are already in sync."""
+        if collection in self._vec_built:
+            return True
+        dim = self.collection_embed_dim(collection)
+        if dim is None or not self._load_vss():
+            return False
+        shadow = _vec_table(collection)
+        self._conn.execute(f"DROP TABLE IF EXISTS {shadow}")
+        self._conn.execute(
+            f"CREATE TABLE {shadow} AS SELECT chunk_id, doc_id, "
+            f'CAST(embedding AS FLOAT[{dim}]) AS e FROM "{_table_name(collection)}"'
+        )
+        self._conn.execute(
+            f'CREATE INDEX "hnsw_{collection}" ON {shadow} USING HNSW (e) '
+            "WITH (metric = 'cosine')"
+        )
+        self._vec_built.add(collection)
+        return True
+
+    def _drop_shadow(self, collection: str) -> None:
+        self._vec_built.discard(collection)
+        self._cached_flags.pop(collection, None)
+        if self._vss_ok:
+            self._conn.execute(f"DROP TABLE IF EXISTS {_vec_table(collection)}")
+
+    def _sync_shadow(self, collection: str, statements: list[str], params: list[Any]) -> None:
+        """Apply a committed write to the shadow table; on failure rebuild it on next use."""
+        try:
+            for sql in statements:
+                self._conn.execute(sql, params if "?" in sql else [])
+        except duckdb.Error:
+            self._drop_shadow(collection)
+
+    def _query_hnsw(
+        self, plan: SelectPlan, dim: int, query_embedding: list[float]
+    ) -> list[SearchHit] | None:
+        """Approximate top k by HNSW, rescored exactly; None to fall back to the exact path.
+
+        The candidates are rescored with the same DOUBLE cosine the exact path uses and
+        ordered by (score desc, rowid asc), so scores and tie order match exact search: only
+        which rows make the top k is approximate.
+        """
+        k = plan.candidate_limit
+        assert k is not None
+        if not any(query_embedding) or not self._ensure_shadow(plan.collection):
+            # A zero query vector scores every row 0: exact search keeps scan order.
+            return None
+        ids = [
+            str(r[0])
+            for r in self._conn.execute(_ann_sql(plan, dim), [query_embedding, k]).fetchall()
+        ]
+        rows = self._row_count(plan.collection) or 0
+        if len(ids) < min(k, rows):
+            return None  # the index returned too few rows: never return a short result
+        table = f'"{_table_name(plan.collection)}"'
+        scored = self._conn.execute(
+            "SELECT chunk_id, doc_id, source, content, metadata, "
+            "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
+            "FROM (SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
+            f"list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec FROM {table} "
+            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) ORDER BY vec_score DESC, _rid ASC",
+            [query_embedding, ids],
+        ).fetchall()
+        return [self._row_to_hit(r, score=float(r[5])) for r in scored]
 
     def explain_delete_sql(self, plan: DeletePlan) -> str:
         return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
 
     def explain_sql(self, plan: SelectPlan) -> str:
+        dim = self._hnsw_ready(plan)
+        if dim is not None:
+            return _ann_sql(plan, dim)
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
 
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
+        if self._hnsw_ready(plan) is not None:
+            return f"hnsw (approximate, rows={self._row_count(plan.collection)})"
         use_postings = self._uses_postings(plan)
         pushed = _pushes_down_topk(plan)
         if not (pushed or _late_materializes(plan, use_postings)):
@@ -1063,7 +1281,13 @@ class DuckDBBackend:
                     f"expected {expected_dim}, got {len(query_embedding)} "
                     f"(check your embedding provider/model)"
                 )
-            params = [[float(x) for x in query_embedding], *params]
+            vector = [float(x) for x in query_embedding]
+            dim = self._hnsw_ready(plan)
+            if dim is not None:
+                hnsw_hits = self._query_hnsw(plan, dim, vector)
+                if hnsw_hits is not None:
+                    return hnsw_hits
+            params = [vector, *params]
         rows = self._conn.execute(sql, params).fetchall()
 
         if search is None:

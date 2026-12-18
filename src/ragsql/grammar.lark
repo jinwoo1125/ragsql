@@ -12,10 +12,14 @@ executable_stmt: ingest_stmt
                | show_collections_stmt
                | drop_collection_stmt
                | delete_stmt
+               | create_vector_index_stmt
+               | drop_vector_index_stmt
 
 show_collections_stmt: "SHOW"i "COLLECTIONS"i
 drop_collection_stmt: "DROP"i "COLLECTION"i IDENT
 delete_stmt: "DELETE"i "FROM"i IDENT where_clause?
+create_vector_index_stmt: "CREATE"i "VECTOR"i "INDEX"i "ON"i IDENT
+drop_vector_index_stmt: "DROP"i "VECTOR"i "INDEX"i "ON"i IDENT
 
 ingest_stmt: "INGEST"i "FROM"i STRING "INTO"i IDENT chunk_clause? embed_clause? metadata_clause? sync_flag?
 chunk_clause: "CHUNK"i "BY"i "(" kv_list ")"

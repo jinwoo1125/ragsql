@@ -31,7 +31,7 @@ RAGSQL에서 문서 청크가 저장되는 테이블을 **Collection**이라 부
 
 ---
 
-## 3. 핵심 문법 (7종)
+## 3. 핵심 문법 (9종)
 
 ### 3.1 `INGEST` — 문서 적재 · 청킹 · 임베딩
 파일을 읽어 청크로 나누고 임베딩을 생성해 Collection에 저장한다. Collection이 없으면 자동 생성한다.
@@ -170,6 +170,7 @@ EXPLAIN ANALYZE <statement>;
   * 넘으면 `SIMILAR TO`는 DuckDB 안에서 정렬·`LIMIT`하고(`top-k pushdown`), `KEYWORD MATCH`/`HYBRID MATCH`는 점수 계산에 필요한 열만 먼저 읽은 뒤 상위 행만 다시 가져온다(`late materialization`).
   * 두 경로의 결과 행·점수·동점 순서는 같다. 행 수는 메타데이터 필터와 무관하게 컬렉션 전체 기준이며, 쓰기(`INGEST`, `DELETE`, `DROP`) 때마다 다시 센다. `DuckDBBackend(cost_config=CostConfig(single_scan_max_rows=0))`은 항상 두 단계 경로를 쓴다.
   * `explain_path`가 없는 커스텀 백엔드는 `backend_path`가 `None`이다.
+  * `CREATE VECTOR INDEX`를 켠 컬렉션에서 필터 없고 후보 수가 있는 `SIMILAR TO`이면 `hnsw (approximate, rows=N)`이고, 백엔드 SQL은 HNSW 후보를 뽑는 1단계 문장이다(3.7).
 
 ### 3.5 Collection 관리 (유틸리티)
 ```sql
@@ -192,6 +193,22 @@ DELETE FROM <collection> [WHERE <metadata_filter>];
 ```sql
 DELETE FROM hr_docs WHERE source LIKE 'archive/%' OR updated_at IS NULL;
 ```
+
+### 3.7 `CREATE / DROP VECTOR INDEX` — 근사 벡터 인덱스 (#12)
+```sql
+CREATE VECTOR INDEX ON <collection>;
+DROP VECTOR INDEX ON <collection>;
+```
+
+* 명시적으로 켤 때만 쓴다(opt-in). 켜면 그 컬렉션에서 **메타데이터 필터가 없고 후보 수 k가 정해진 `SIMILAR TO`**가 HNSW 인덱스(DuckDB `vss` 확장)로 후보 k개를 찾는다. k는 `LIMIT`이고, `LIMIT` 없이 `RERANK`만 있으면 옵티마이저가 정한 후보 수(20)다.
+* 근사 검색이다. 돌려주는 행은 정확 검색과 같은 코사인(DOUBLE)으로 다시 점수를 매기고 `(점수 내림차순, rowid 오름차순)`으로 정렬하므로 점수와 동점 순서는 정확 검색과 같다. 다만 어떤 행이 상위 k에 드는지는 다를 수 있다(특히 점수가 같은 행이 많을 때).
+* 필터가 있는 검색(prefilter·postfilter 모두), 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
+* 켜짐 여부는 컬렉션 레지스트리(파일)에 저장된다. 인덱스 자체는 메모리에만 있다. 파일에 쓰지 않는 것은 DuckDB의 HNSW 영속화가 실험 기능이기 때문이다. 파일을 다시 열면 그 컬렉션의 첫 검색 때 다시 만든다(5만 행 × 512차원 기준 약 1.4초).
+* `INGEST`/`DELETE`는 커밋 뒤 인덱스에도 반영된다. `DROP COLLECTION`은 인덱스 설정도 지운다. `DROP VECTOR INDEX` 뒤에는 결과가 정확 검색과 같다.
+* 없는 컬렉션이면 "does not exist" 에러다. `vss` 확장을 불러올 수 없으면(오프라인 등) `CREATE`는 에러이고, 이미 켜진 파일은 정확 검색으로 동작한다.
+* 이미 켜져(꺼져) 있으면 아무것도 바꾸지 않고 `changed=False`를 반환한다. 두 문장 모두 해당 컬렉션의 시맨틱 캐시를 무효화한다.
+* `EXPLAIN CREATE VECTOR INDEX ...`는 실행하지 않고 `CreateVectorIndex` 단계를 보여 주며, `EXPLAIN ANALYZE`는 실제로 실행한다.
+* 탐색 폭은 `DuckDBBackend(cost_config=CostConfig(hnsw_ef_search=256))`으로 정한다(기본 256, DuckDB 기본값은 64).
 
 ---
 
@@ -276,10 +293,14 @@ executable_stmt: ingest_stmt
                | show_collections_stmt
                | drop_collection_stmt
                | delete_stmt
+               | create_vector_index_stmt
+               | drop_vector_index_stmt
 
 show_collections_stmt: "SHOW" "COLLECTIONS"
 drop_collection_stmt: "DROP" "COLLECTION" IDENT
 delete_stmt: "DELETE" "FROM" IDENT where_clause?
+create_vector_index_stmt: "CREATE" "VECTOR" "INDEX" "ON" IDENT
+drop_vector_index_stmt: "DROP" "VECTOR" "INDEX" "ON" IDENT
 
 ingest_stmt: "INGEST" "FROM" STRING "INTO" IDENT
              chunk_clause?
