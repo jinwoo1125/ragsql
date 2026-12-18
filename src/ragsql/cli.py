@@ -24,6 +24,7 @@ from ragsql.engine import (
     ExplainResult,
     IngestResult,
     QueryResult,
+    VectorIndexResult,
 )
 from ragsql.parser import ParseError
 from ragsql.planner import PlanError
@@ -133,6 +134,18 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
 
     if isinstance(result, DeleteResult):
         return f"Deleted {result.deleted_chunks} chunk(s) from '{result.collection}'."
+
+    if isinstance(result, VectorIndexResult):
+        if result.create:
+            if result.changed:
+                return (
+                    f"Created vector index on '{result.collection}': SIMILAR TO ... LIMIT "
+                    "without filters is now approximate (HNSW)."
+                )
+            return f"Vector index on '{result.collection}' already exists."
+        if result.changed:
+            return f"Dropped vector index on '{result.collection}': vector search is exact again."
+        return f"Collection '{result.collection}' has no vector index."
 
     if isinstance(result, QueryResult):
         flags: list[str] = []

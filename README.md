@@ -150,6 +150,9 @@ EXPAND WINDOW 1;
 
 -- Remove chunks by metadata (search predicates are not allowed here).
 DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
+
+-- Opt in to approximate (HNSW) vector search for a large collection.
+CREATE VECTOR INDEX ON kb;
 ```
 
 | Feature | Syntax | Notes |
@@ -158,6 +161,7 @@ DELETE FROM kb WHERE source LIKE '%/security.md' OR year < 2024;
 | Search | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | One search predicate per `SELECT`, combined with filters by `AND`. `fusion = 'rrf'` (Reciprocal Rank Fusion) uses ranks instead of min-max-normalized scores, so it ignores score scale. |
 | Neighbouring chunks | `EXPAND WINDOW <n>` | After `RERANK`, each hit's content is widened with up to `n` chunks before and after it in the same document. Hits whose windows overlap or touch merge into one, keeping the best rank and score. |
 | Delete chunks | `DELETE FROM <collection> [WHERE <filters>]` | Without `WHERE`, every chunk is deleted but the collection stays. Chunks and their BM25 index go in one transaction. |
+| Vector index | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | Opt-in HNSW index (DuckDB `vss`) for `SIMILAR TO` without metadata filters, when it has a candidate limit (`LIMIT`, or the 20 candidates the optimizer gives `RERANK` without `LIMIT`). Approximate: the returned rows keep exact scores and order, but a few of the exact top rows can be missed. Other searches stay exact. The setting is saved in the file, but the index lives in memory and is rebuilt on first use after a reopen. See [Vector index](#vector-index-create-vector-index). |
 | Prune deleted files | `INGEST ... SYNC` | Only documents under the same pattern whose files are gone. If the pattern now matches no file, it is still an error, so a typo or an unmounted disk cannot empty a collection. `EXPLAIN INGEST ... SYNC` previews what would be removed. |
 | Other | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -375,6 +379,7 @@ Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation quer
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
 | Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 0.92 ms |
+| Vector Only + `CREATE VECTOR INDEX` | 1.00 | 1.00 | 1.24 ms |
 | BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 0.87 ms |
 | Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 1.20 ms |
 | Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 1.31 ms |
@@ -489,6 +494,23 @@ A query whose terms appear in every distractor (`정기 회의 일정 공유`) m
 | 10,000 | `HYBRID MATCH` | 21.7 / 22.1 ms | 26.1 / 38.1 ms |
 | 50,000 | `KEYWORD MATCH` | 88.6 / 100.3 ms | 103.6 / 110.2 ms |
 | 50,000 | `HYBRID MATCH` | 112.1 / 124.4 ms | 118.4 / 127.6 ms |
+
+#### Vector index (`CREATE VECTOR INDEX`)
+
+`CREATE VECTOR INDEX ON <collection>` (#12) turns on an approximate HNSW index (DuckDB's `vss` extension, installed on first use) for `SIMILAR TO` with no metadata filter and a candidate limit (`LIMIT`, or the optimizer's 20 candidates for `RERANK` without `LIMIT`).
+- **How it works.** The HNSW index finds the candidates. They are then rescored with the same cosine as exact search, so scores and tie order match. Only which rows make the top k is approximate.
+- **What stays exact.** Filtered queries, `KEYWORD MATCH`, `HYBRID MATCH`, and searches that read every row (no `LIMIT` and no `RERANK`) keep the exact paths.
+- **Storage.** The index is not written to the `.duckdb` file, because DuckDB's HNSW persistence is experimental. It is rebuilt in memory on the first search after a reopen.
+- **Tuning.** `CostConfig(hnsw_ef_search=256)` sets the search breadth. DuckDB's default is 64, but 256 lifted recall@10 on hard random vectors from 0.70 to 0.96 for about 10% more time.
+
+Real embeddings: `embeddinggemma` (768-dim), 10,000 docstring chunks from installed Python packages, and 50 held-out chunks as queries, backend only. This was a one-off script, not in the repo. Latency is from a run with nothing else on the machine; a run while Ollama was still busy gave 34 / 8.5 ms, the same ratio of about 4×.
+
+| Rows | Exact `SIMILAR TO` | HNSW | recall@10 / @20 | Same top-1 | Index build |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | – | – | 1.000 / 1.000 | 100% | 0.19 s |
+| 10,000 | 7.0 ms | 1.7 ms | 0.997 / 0.998 | ≥ 99.6% | 0.4 s |
+
+`run_scale.py` prints the same comparison on its mock corpus. The mock embedder's sparse hash vectors are a hard case for HNSW: most pairs have cosine 0, so the graph has little to follow. There, recall falls from 0.98 at 1k to 0.16 at 50k, measured tie-aware. Use the index with real embeddings. `run_eval.py` keeps Recall@3 and MRR at 1.00 with the index on.
 
 Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.execute`; the profiler inflates Python relative to C):
 

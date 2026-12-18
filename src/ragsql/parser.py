@@ -33,6 +33,7 @@ from ragsql.ast import (
     SelectStatement,
     ShowCollectionsStatement,
     Statement,
+    VectorIndexStatement,
 )
 
 _GRAMMAR_PATH = Path(__file__).with_name("grammar.lark")
@@ -100,6 +101,12 @@ class _AstTransformer(Transformer[Token, Any]):
 
     def drop_collection_stmt(self, items: list[Any]) -> DropCollectionStatement:
         return DropCollectionStatement(collection=str(items[0]))
+
+    def create_vector_index_stmt(self, items: list[Any]) -> VectorIndexStatement:
+        return VectorIndexStatement(collection=str(items[0]), create=True)
+
+    def drop_vector_index_stmt(self, items: list[Any]) -> VectorIndexStatement:
+        return VectorIndexStatement(collection=str(items[0]), create=False)
 
     def delete_stmt(self, items: list[Any]) -> DeleteStatement:
         where = items[1][1] if len(items) == 2 else None

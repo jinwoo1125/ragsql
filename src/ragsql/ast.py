@@ -155,6 +155,14 @@ class DeleteStatement:
     where: Predicate | None = None
 
 
+@dataclass(frozen=True)
+class VectorIndexStatement:
+    """`CREATE VECTOR INDEX ON c` (create=True) or `DROP VECTOR INDEX ON c` (create=False)."""
+
+    collection: str
+    create: bool
+
+
 ExecutableStatement: TypeAlias = (
     IngestStatement
     | SelectStatement
@@ -162,6 +170,7 @@ ExecutableStatement: TypeAlias = (
     | ShowCollectionsStatement
     | DropCollectionStatement
     | DeleteStatement
+    | VectorIndexStatement
 )
 
 

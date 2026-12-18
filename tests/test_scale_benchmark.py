@@ -23,5 +23,7 @@ def test_run_scale_tiny(
         # latency, prefilter and profile rows per size (+ common-term rows)
         assert out.count(f"`{label}`") == 2 + 2 + 2 + extra
     assert "| 110 |" in out  # 10 targets + 20 distractors x 5 categories
+    index = out.split("=== CREATE VECTOR INDEX")[1].split("\n=== ")[0]
+    assert "| 110 |" in index or "skipped" in index
     profile = out.split("=== cProfile breakdown")[1]
     assert "| `HYBRID MATCH` | postfilter |" in profile

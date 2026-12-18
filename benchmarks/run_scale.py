@@ -176,6 +176,57 @@ def _measure_backend_prefilter(
     return statistics.mean(latencies), _p95(latencies)
 
 
+def _measure_vector_index(
+    backend: DuckDBBackend, embedder: MockEmbeddingProvider, limit: int, repeats: int
+) -> str | None:
+    """CREATE VECTOR INDEX (#12): build time, exact vs HNSW latency and recall@limit.
+
+    The mock embedder's sparse hash vectors are a hard case for HNSW (most pairs have cosine
+    0, so the graph has little to follow); real embeddings score much higher.
+
+    Backend only, unfiltered `SIMILAR TO` (the one shape the index serves). Returns a table
+    row, or None when DuckDB's vss extension cannot be loaded. Leaves the index off.
+    """
+    plans = [
+        build_plan(parse(f"SELECT * FROM bench WHERE content SIMILAR TO '{c.query}' LIMIT {limit}"))
+        for c in EVAL_CASES
+    ]
+    embs = [embedder.embed([c.query])[0] for c in EVAL_CASES]
+
+    def run() -> tuple[float, list[list[float]]]:
+        latencies: list[float] = []
+        found: list[list[float]] = []
+        for _ in range(repeats):
+            found = []
+            for plan, emb in zip(plans, embs, strict=True):
+                assert isinstance(plan, SelectPlan)
+                t0 = time.perf_counter()
+                hits = backend.query(plan, query_embedding=emb)
+                latencies.append((time.perf_counter() - t0) * 1000.0)
+                found.append([h.score for h in hits])
+        return statistics.mean(latencies), found
+
+    exact_ms, exact = run()
+    t0 = time.perf_counter()
+    try:
+        backend.set_vector_index("bench", True)
+    except ValueError:
+        return None
+    build_s = time.perf_counter() - t0
+    hnsw_ms, approx = run()
+    backend.set_vector_index("bench", False)
+    # Tie-aware: a hit counts if it scores at least the exact k-th score. The mock embedder
+    # gives hundreds of rows the same score, so comparing chunk_ids would mostly measure
+    # which tied rows each path happened to pick.
+    recall = statistics.mean(
+        sum(score >= e[-1] - 1e-12 for score in a) / len(e) if e else 1.0
+        for a, e in zip(approx, exact, strict=True)
+    )
+
+    n = backend._row_count("bench") or 0
+    return f"| {n:,} | {build_s:.2f} s | {exact_ms:.2f} ms | {hnsw_ms:.2f} ms | {recall:.3f} |"
+
+
 def _profile(engine: Engine, backend: DuckDBBackend, sql: str) -> tuple[float, dict[str, float]]:
     real_conn = backend._conn
     backend._conn = _ProfiledConn(real_conn)  # type: ignore[assignment]
@@ -245,6 +296,7 @@ def main(argv: list[str] | None = None) -> None:
     query_rows: list[str] = []
     prefilter_rows: list[str] = []
     common_rows: list[str] = []
+    index_rows: list[str] = []
     largest: tuple[int, Engine, DuckDBBackend] | None = None
 
     for size in sorted(sizes):
@@ -292,6 +344,10 @@ def main(argv: list[str] | None = None) -> None:
                 cells.append(f"{avg:.1f} ms | {p95:.1f} ms")
             common_rows.append(f"| {n:,} | `{label}` | {' | '.join(cells)} |")
 
+        index_row = _measure_vector_index(backend, embedder, args.limit, args.repeats)
+        if index_row is not None:
+            index_rows.append(index_row)
+
         if largest is not None:
             largest[1].close()
         largest = (n, engine, backend)
@@ -316,6 +372,17 @@ def main(argv: list[str] | None = None) -> None:
     print("| Chunks | Search | No filter avg | No filter p95 | Filter avg | Filter p95 |")
     print("| ---: | :--- | ---: | ---: | ---: | ---: |")
     print("\n".join(common_rows))
+
+    print(
+        "\n=== CREATE VECTOR INDEX (#12): backend-only SIMILAR TO, no filter; "
+        f"recall@{args.limit} against exact search ==="
+    )
+    if index_rows:
+        print("| Chunks | Index build | Exact avg | HNSW avg | Recall |")
+        print("| ---: | ---: | ---: | ---: | ---: |")
+        print("\n".join(index_rows))
+    else:
+        print("(skipped: DuckDB's vss extension could not be loaded)")
 
     assert largest is not None
     n, engine, backend = largest

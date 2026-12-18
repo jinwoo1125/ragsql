@@ -187,11 +187,17 @@ def _optimizer_sql(case: EvalCase) -> str:
 
 
 def _fresh_engine(
-    chunks: list[ChunkRecord], embedder: EmbeddingProvider, reranker: RerankerProvider
+    chunks: list[ChunkRecord],
+    embedder: EmbeddingProvider,
+    reranker: RerankerProvider,
+    *,
+    vector_index: bool = False,
 ) -> Engine:
     backend = DuckDBBackend()
     backend.upsert_chunks("bench", chunks)
     engine = Engine(backend=backend, embedder=embedder, reranker=reranker)
+    if vector_index:  # approximate HNSW for SIMILAR TO ... LIMIT (#12)
+        engine.execute("CREATE VECTOR INDEX ON bench")
     # Untimed warm-up of the hybrid + rerank path; optimize=False so no cache entry is created.
     engine.execute(
         "SELECT chunk_id FROM bench WHERE content HYBRID MATCH 'warm up' LIMIT 20 RERANK TOP 3",
@@ -281,8 +287,14 @@ def main(argv: list[str] | None = None) -> None:
         ),
     ]
 
-    for label, builder in strategies:
-        engine = _fresh_engine(chunks, embedder, reranker)
+    runs = [(label, builder, False) for label, builder in strategies]
+    runs.insert(1, ("Vector Only + VECTOR INDEX", strategies[0][1], True))
+    for label, builder, vector_index in runs:
+        try:
+            engine = _fresh_engine(chunks, embedder, reranker, vector_index=vector_index)
+        except ValueError as exc:  # DuckDB's vss extension could not be loaded
+            print(f"- {label:28s} | skipped: {exc}")
+            continue
         m = _eval_pass(engine, builder, EVAL_CASES, optimize=False)
         print(
             f"- {label:28s} | Recall@3: {m['recall_at_3']:.2f} | MRR: {m['mrr']:.2f} | "

@@ -23,6 +23,7 @@ from ragsql.ast import (
     SelectStatement,
     ShowCollectionsStatement,
     Statement,
+    VectorIndexStatement,
 )
 
 DEFAULT_CHUNK_SIZE = 500
@@ -101,8 +102,22 @@ class DeletePlan:
     metadata_filter: Predicate | None = None  # None deletes every chunk
 
 
+@dataclass(frozen=True)
+class VectorIndexPlan:
+    """Turn the approximate (HNSW) vector index of a collection on or off (#12)."""
+
+    collection: str
+    create: bool
+
+
 ExecutablePlan: TypeAlias = (
-    IngestPlan | SelectPlan | AskPlan | ShowCollectionsPlan | DropCollectionPlan | DeletePlan
+    IngestPlan
+    | SelectPlan
+    | AskPlan
+    | ShowCollectionsPlan
+    | DropCollectionPlan
+    | DeletePlan
+    | VectorIndexPlan
 )
 
 
@@ -137,6 +152,8 @@ def build_plan(stmt: Statement, *, optimize: bool = True) -> Plan:
             return DropCollectionPlan(collection=stmt.collection.lower())
         case DeleteStatement():
             return _plan_delete(stmt)
+        case VectorIndexStatement():
+            return VectorIndexPlan(collection=stmt.collection.lower(), create=stmt.create)
     raise PlanError(f"Unsupported statement: {type(stmt).__name__}")
 
 
