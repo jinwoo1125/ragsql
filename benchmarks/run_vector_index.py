@@ -1,44 +1,54 @@
-"""Vector index benchmark with real embeddings (#12, #61): exact vs HNSW, with and without
-a metadata filter.
+"""Vector index benchmark with real embeddings (#12, #61, #66): exact search vs HNSW, with and
+without a metadata filter, and the three filtered paths.
 
 The corpus is real prose: docstrings from a directory of Python files (a virtualenv's
-site-packages or uv's cache both work), cut into 300-character chunks. Each chunk gets a
-`bucket` metadata value `i % 100`, so `bucket < 20` keeps 20% of the rows. Held-out chunks
-are the queries. Embeddings come from an OpenAI-compatible endpoint (Ollama by default) and
-are cached to a JSON file, so later runs need no server:
+site-packages or uv's cache both work), cut into 300-character chunks. Held-out chunks are
+the queries. Embeddings come from an OpenAI-compatible endpoint (Ollama by default) and are
+cached to a JSON file, so later runs need no server:
 
     uv run python benchmarks/run_vector_index.py --corpus-dir .venv/lib \\
         --rows 50000 --embed-model embeddinggemma --cache vecs.json
 
 Backend only (`DuckDBBackend.query`), `SIMILAR TO ... LIMIT k`. Exact search runs first with
-the index off, then the same queries with `CREATE VECTOR INDEX` on. Recall@k compares
-chunk_ids with the exact top k; "fallbacks" counts HNSW searches that returned fewer than k
-candidates and were rerun exactly (they are never short).
+the index off, then the same queries with `CREATE VECTOR INDEX` on. Two kinds of filter:
+
+- **Random:** `bucket = i % 100`, so `bucket < 20` keeps 20% of the rows, unrelated to
+  meaning.
+- **Correlated:** each chunk is labelled with its most similar of C anchor chunks (C = 5, 20,
+  100; a one-pass clustering). For each query, "same" keeps the query's own cluster
+  (positive correlation) and "far" keeps its least similar cluster (negative).
+
+Each filter runs on the automatic path (#66) and on each path forced through `CostConfig`.
+Recall@k compares chunk_ids with the exact top k. "Fallbacks" counts index searches that
+came up short and were rerun exactly; results are never short.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import random
 import re
 import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
-from ragsql.backends import ChunkRecord, DuckDBBackend
+from ragsql.backends import ChunkRecord, CostConfig, DuckDBBackend
 from ragsql.backends import duckdb as duckdb_backend
 from ragsql.parser import parse
 from ragsql.planner import SelectPlan, build_plan
 from ragsql.providers import OpenAICompatEmbeddingProvider
 
-FILTERS = [
-    ("none", 1.0, ""),
-    ("bucket < 50", 0.5, "bucket < 50 AND "),
-    ("bucket < 20", 0.2, "bucket < 20 AND "),
-    ("bucket < 5", 0.05, "bucket < 5 AND "),
-    ("bucket < 1", 0.01, "bucket < 1 AND "),
-]
+RANDOM_FILTERS = [50, 20, 10, 5, 3, 1]  # bucket < n keeps n% of the rows
+CLUSTERS = [5, 20, 100]  # anchors per clustering: clusters of roughly 20%, 5% and 1%
+PATHS = {
+    "auto": CostConfig(),
+    "filtered": CostConfig(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=0),
+    "over-fetch": CostConfig(hnsw_overfetch_min_selectivity=0),
+}
 
 
 def _texts(corpus_dir: Path, need: int) -> list[str]:
@@ -82,6 +92,32 @@ def _embeddings(args: argparse.Namespace, need: int) -> tuple[list[str], list[li
     return texts, vecs
 
 
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)) or 1.0)
+
+
+def _label_clusters(backend: DuckDBBackend, rows: int) -> dict[int, list[int]]:
+    """Label each chunk with its most similar anchor, per clustering; return the anchors.
+
+    One SQL pass on the collection table, before the index is built so the shadow copies
+    the labels. Benchmark-only: it writes the backend's table directly.
+    """
+    anchors = {c: sorted(random.Random(c).sample(range(rows), c)) for c in CLUSTERS}
+    for c, ids in anchors.items():
+        backend._conn.execute(
+            "UPDATE col_kb SET metadata = json_merge_patch(metadata, json_object(?, lab)) "
+            "FROM (SELECT t.chunk_id AS cid, "
+            "arg_max(CAST(substr(a.chunk_id, 2) AS INTEGER), "
+            "list_cosine_similarity(t.embedding, a.embedding)) AS lab "
+            "FROM col_kb t, (SELECT chunk_id, embedding FROM col_kb "
+            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) a GROUP BY t.chunk_id) "
+            "WHERE chunk_id = cid",
+            [f"c{c}", [f"c{i}" for i in ids]],
+        )
+    return anchors
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--corpus-dir", help="Directory searched for *.py docstrings.")
@@ -104,66 +140,117 @@ def main() -> None:
             for i in range(args.rows)
         ],
     )
-    print(f"  upsert took {time.perf_counter() - t0:.0f} s", file=sys.stderr)
+    anchors = _label_clusters(backend, args.rows)
+    print(f"  upsert and clustering took {time.perf_counter() - t0:.0f} s", file=sys.stderr)
     queries = vecs[args.rows :]
+    sizes = {
+        c: dict(
+            backend._conn.execute(
+                "SELECT CAST(json_extract(metadata, ?) AS INTEGER), COUNT(*) FROM col_kb "
+                "GROUP BY 1",
+                [f"$.c{c}"],
+            ).fetchall()
+        )
+        for c in CLUSTERS
+    }
+
+    def plan_for(where: str) -> SelectPlan:
+        extra = f"{where} AND " if where else ""
+        plan = build_plan(
+            parse(f"SELECT * FROM kb WHERE {extra}content SIMILAR TO 'q' LIMIT {args.k}")
+        )
+        assert isinstance(plan, SelectPlan)
+        return plan
+
+    # Each condition is one plan per query: (label, rows kept, plans).
+    conditions: list[tuple[str, str, float, list[SelectPlan]]] = [
+        ("random", "none", 1.0, [plan_for("")] * len(queries))
+    ]
+    for pct in RANDOM_FILTERS:
+        conditions.append(
+            ("random", f"bucket < {pct}", pct / 100, [plan_for(f"bucket < {pct}")] * len(queries))
+        )
+    for c in CLUSTERS:
+        anchor_vecs = {a: vecs[a] for a in anchors[c]}
+        near: list[int] = []
+        far: list[int] = []
+        for q in queries:
+            ranked = sorted(anchor_vecs, key=lambda a, q=q: _cosine(q, anchor_vecs[a]))
+            near.append(ranked[-1])
+            far.append(ranked[0])
+        for name, labels in (("same", near), ("far", far)):
+            kept = statistics.mean(sizes[c].get(lab, 0) for lab in labels) / args.rows
+            plans = [plan_for(f"c{c} = {lab}") for lab in labels]
+            conditions.append((f"{c} clusters", name, kept, plans))
 
     fallbacks = 0
+    chosen: Counter[str] = Counter()
     real_query_hnsw = backend._query_hnsw
 
-    def counting(*a: object, **kw: object) -> object:
+    def counting(plan: SelectPlan, route: tuple, vector: list[float]) -> object:
         nonlocal fallbacks
-        hits = real_query_hnsw(*a, **kw)  # type: ignore[arg-type]
-        fallbacks += hits is None
+        hits = real_query_hnsw(plan, route, vector)
+        chosen[route[1]] += 1
+        fallbacks += hits is None and route[1] != "exact"
         return hits
 
-    backend._query_hnsw = counting  # type: ignore[method-assign]
+    backend._query_hnsw = counting  # type: ignore[assignment]
 
-    def run(plan: SelectPlan) -> tuple[float, list[list[str]]]:
+    def run(plans: list[SelectPlan]) -> tuple[float, list[list[str]]]:
         latencies: list[float] = []
         found: list[list[str]] = []
         for _ in range(args.repeats):
             found = []
-            for q in queries:
+            for plan, q in zip(plans, queries, strict=True):
                 t = time.perf_counter()
                 hits = backend.query(plan, q)
                 latencies.append((time.perf_counter() - t) * 1000.0)
                 found.append([h.chunk_id for h in hits])
         return statistics.mean(latencies), found
 
-    plans = []
-    for _, _, where in FILTERS:
-        plan = build_plan(
-            parse(f"SELECT * FROM kb WHERE {where}content SIMILAR TO 'q' LIMIT {args.k}")
-        )
-        assert isinstance(plan, SelectPlan)
-        plans.append(plan)
-    exact = [run(plan) for plan in plans]
+    exact = [run(plans) for *_, plans in conditions]
     t0 = time.perf_counter()
     backend.set_vector_index("kb", True)
-    backend.query(plans[0], queries[0])  # builds the shadow table and the HNSW graph
+    backend.query(conditions[0][3][0], queries[0])  # builds the shadow table and the graph
     build_s = time.perf_counter() - t0
 
     dim = len(vecs[0])
+    runs = args.queries * args.repeats
     print(
         f"\n=== {args.rows:,} chunks x {dim} dims ({args.embed_model}), "
-        f"{args.queries} queries, k={args.k}, index build {build_s:.1f} s, "
+        f"{args.queries} queries x {args.repeats}, k={args.k}, index build {build_s:.1f} s, "
         f"hnsw_ef_search={backend.cost_config.hnsw_ef_search} ==="
     )
+    print("Each cell: average latency / recall@k. Auto (#66) picks the path per query.")
     print(
-        "| Filter | Rows kept | Exact avg | HNSW avg | Speedup | Recall@k | Top-1 same "
-        "| Fallbacks |"
+        "| Filter | Condition | Rows kept | Exact | Auto path | Auto | Filtered HNSW "
+        "| Over-fetch | Auto fallbacks |"
     )
-    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    for (label, share, _), plan, (exact_ms, ex) in zip(FILTERS, plans, exact, strict=True):
-        assert backend.explain_path(plan).startswith("hnsw")  # type: ignore[union-attr]
-        fallbacks = 0
-        hnsw_ms, ap = run(plan)
-        recall = statistics.mean(len(set(a) & set(e)) / len(e) for a, e in zip(ap, ex, strict=True))
-        top1 = statistics.mean(a[0] == e[0] for a, e in zip(ap, ex, strict=True))
+    print("| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |")
+    for (kind, name, kept, plans), (exact_ms, ex) in zip(conditions, exact, strict=True):
+        cells: dict[str, str] = {}
+        path = auto_fallbacks = ""
+        for mode, config in PATHS.items():
+            if name == "none" and mode != "auto":
+                cells[mode] = "–"
+                continue
+            backend.cost_config = config
+            fallbacks = 0
+            chosen.clear()
+            ms, ap = run(plans)
+            recall = statistics.mean(
+                len(set(a) & set(e)) / max(len(e), 1) for a, e in zip(ap, ex, strict=True)
+            )
+            cells[mode] = f"{ms:.1f} ms / {recall:.3f}"
+            if mode == "auto":
+                path = ", ".join(f"{p} {n * 100 // runs}%" for p, n in chosen.most_common())
+                auto_fallbacks = f"{fallbacks}/{runs}"
+        backend.cost_config = PATHS["auto"]
         print(
-            f"| {label} | {share:.0%} | {exact_ms:.1f} ms | {hnsw_ms:.1f} ms | "
-            f"{exact_ms / hnsw_ms:.1f}x | {recall:.3f} | {top1:.0%} | "
-            f"{fallbacks}/{args.queries * args.repeats} |"
+            f"| {kind} | {name} | {kept:.1%} | {exact_ms:.1f} ms | {path or 'exact'} | "
+            f"{cells['auto']} | {cells['filtered']} | {cells['over-fetch']} | "
+            f"{auto_fallbacks} |",
+            flush=True,
         )
     print(f"\nduckdb {duckdb_backend.duckdb.__version__}")
 

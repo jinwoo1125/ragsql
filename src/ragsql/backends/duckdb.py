@@ -807,7 +807,9 @@ class DuckDBBackend:
         self._vss_ok: bool | None = None
         self._vss_error = ""
         self._vec_built: set[str] = set()
-        self._vec_sampled: set[str] = set()  # collections whose selectivity sample is current
+        # Collection -> {(filter SQL, params): selectivity} on the current sample (#66). A
+        # collection is absent until its sample is drawn, and dropped on every write.
+        self._selectivities: dict[str, dict[tuple[str, str], float]] = {}
         self._cached_flags: dict[str, bool] = {}  # vector_index per collection
         # Collection tables written before EXPAND WINDOW lack chunk_index. Migrate them here,
         # not on the next upsert, so an older file can be queried right away; their NULL
@@ -1206,7 +1208,7 @@ class DuckDBBackend:
             "WITH (metric = 'cosine')"
         )
         self._vec_built.add(collection)
-        self._vec_sampled.discard(collection)
+        self._selectivities.pop(collection, None)
         return True
 
     def _selectivity(self, plan: SelectPlan) -> float:
@@ -1214,22 +1216,28 @@ class DuckDBBackend:
 
         The sample is a reservoir of `_SELECTIVITY_SAMPLE_ROWS` rows, drawn with a fixed seed
         after the shadow is built or written to. A collection no larger than the sample is
-        measured exactly.
+        measured exactly. Each filter's estimate is kept until the next write.
         """
         assert plan.metadata_filter is not None
         sample = _vec_sample_table(plan.collection)
-        if plan.collection not in self._vec_sampled:
+        known = self._selectivities.get(plan.collection)
+        if known is None:
             self._conn.execute(
                 f"CREATE OR REPLACE TABLE {sample} AS SELECT {_SHADOW_COLUMNS} "
                 f"FROM {_vec_table(plan.collection)} "
                 f"USING SAMPLE reservoir({_SELECTIVITY_SAMPLE_ROWS} ROWS) REPEATABLE (66)"
             )
-            self._vec_sampled.add(plan.collection)
+            known = self._selectivities[plan.collection] = {}
         clause, params = _compile_predicate(plan.metadata_filter)
-        row = self._conn.execute(
-            f"SELECT COUNT(*) FILTER (WHERE {clause}), COUNT(*) FROM {sample}", params
-        ).fetchone()
-        return row[0] / row[1] if row and row[1] else 0.0
+        key = (clause, repr(params))
+        if key not in known:
+            if len(known) >= 256:  # many distinct filters between writes: start over
+                known.clear()
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FILTER (WHERE {clause}), COUNT(*) FROM {sample}", params
+            ).fetchone()
+            known[key] = row[0] / row[1] if row and row[1] else 0.0
+        return known[key]
 
     def _hnsw_route(self, plan: SelectPlan) -> tuple[int, str, float | None, int | None] | None:
         """(dim, path, selectivity, over-fetch candidates) for an indexed search, else None.
@@ -1257,7 +1265,7 @@ class DuckDBBackend:
 
     def _drop_shadow(self, collection: str) -> None:
         self._vec_built.discard(collection)
-        self._vec_sampled.discard(collection)
+        self._selectivities.pop(collection, None)
         self._cached_flags.pop(collection, None)
         if self._vss_ok:
             self._conn.execute(f"DROP TABLE IF EXISTS {_vec_table(collection)}")
@@ -1265,7 +1273,7 @@ class DuckDBBackend:
 
     def _sync_shadow(self, collection: str, statements: list[str], params: list[Any]) -> None:
         """Apply a committed write to the shadow table; on failure rebuild it on next use."""
-        self._vec_sampled.discard(collection)  # the selectivity sample is redrawn lazily
+        self._selectivities.pop(collection, None)  # the selectivity sample is redrawn lazily
         try:
             for sql in statements:
                 self._conn.execute(sql, params if "?" in sql else [])
