@@ -170,7 +170,7 @@ EXPLAIN ANALYZE <statement>;
   * 넘으면 `SIMILAR TO`는 DuckDB 안에서 정렬·`LIMIT`하고(`top-k pushdown`), `KEYWORD MATCH`/`HYBRID MATCH`는 점수 계산에 필요한 열만 먼저 읽은 뒤 상위 행만 다시 가져온다(`late materialization`).
   * 두 경로의 결과 행·점수·동점 순서는 같다. 행 수는 메타데이터 필터와 무관하게 컬렉션 전체 기준이며, 쓰기(`INGEST`, `DELETE`, `DROP`) 때마다 다시 센다. `DuckDBBackend(cost_config=CostConfig(single_scan_max_rows=0))`은 항상 두 단계 경로를 쓴다.
   * `explain_path`가 없는 커스텀 백엔드는 `backend_path`가 `None`이다.
-  * `CREATE VECTOR INDEX`를 켠 컬렉션에서 필터 없고 후보 수가 있는 `SIMILAR TO`이면 `hnsw (approximate, rows=N)`이고, 백엔드 SQL은 HNSW 후보를 뽑는 1단계 문장이다(3.7).
+  * `CREATE VECTOR INDEX`를 켠 컬렉션에서 후보 수가 있는 `SIMILAR TO`이면 `hnsw (approximate, rows=N)`(필터가 있으면 `hnsw filtered (approximate, rows=N)`)이고, 백엔드 SQL은 HNSW 후보를 뽑는 1단계 문장이다(3.7).
 
 ### 3.5 Collection 관리 (유틸리티)
 ```sql
@@ -194,15 +194,17 @@ DELETE FROM <collection> [WHERE <metadata_filter>];
 DELETE FROM hr_docs WHERE source LIKE 'archive/%' OR updated_at IS NULL;
 ```
 
-### 3.7 `CREATE / DROP VECTOR INDEX` — 근사 벡터 인덱스 (#12)
+### 3.7 `CREATE / DROP VECTOR INDEX` — 근사 벡터 인덱스 (#12, #61)
 ```sql
 CREATE VECTOR INDEX ON <collection>;
 DROP VECTOR INDEX ON <collection>;
 ```
 
-* 명시적으로 켤 때만 쓴다(opt-in). 켜면 그 컬렉션에서 **메타데이터 필터가 없고 후보 수 k가 정해진 `SIMILAR TO`**가 HNSW 인덱스(DuckDB `vss` 확장)로 후보 k개를 찾는다. k는 `LIMIT`이고, `LIMIT` 없이 `RERANK`만 있으면 옵티마이저가 정한 후보 수(20)다.
+* 명시적으로 켤 때만 쓴다(opt-in). 켜면 그 컬렉션에서 **후보 수 k가 정해진 `SIMILAR TO`**(메타데이터 prefilter가 있어도 된다, #61)가 HNSW 인덱스(DuckDB `vss` 확장)로 후보 k개를 찾는다. k는 `LIMIT`이고, `LIMIT` 없이 `RERANK`만 있으면 옵티마이저가 정한 후보 수(20)다.
 * 근사 검색이다. 돌려주는 행은 정확 검색과 같은 코사인(DOUBLE)으로 다시 점수를 매기고 `(점수 내림차순, rowid 오름차순)`으로 정렬하므로 점수와 동점 순서는 정확 검색과 같다. 다만 어떤 행이 상위 k에 드는지는 다를 수 있다(특히 점수가 같은 행이 많을 때).
-* 필터가 있는 검색(prefilter·postfilter 모두), 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
+* 필터가 있으면 인덱스 안에서 필터를 함께 적용한다. 인덱스용 메모리 테이블이 `doc_id`, `source`, `metadata`를 복사해 두므로 필터의 판정 규칙은 정확 검색과 같다. 인덱스가 k개보다 적은 후보를 돌려주면(필터에 맞는 행이 k개보다 적을 때 포함) 정확 검색으로 다시 실행하므로 결과가 모자라지 않는다.
+* 필터가 좁으면(행의 약 5% 이하) 빨라지지 않고 정확 검색과 비슷하거나 조금 느릴 수 있다. prefilter가 이미 행을 줄여 정확 검색도 빠르기 때문이다. 선택도에 따른 자동 선택은 통계 기반 옵티마이저 작업으로 남긴다.
+* `content`를 읽는 필터, postfilter, 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
 * 켜짐 여부는 컬렉션 레지스트리(파일)에 저장된다. 인덱스 자체는 메모리에만 있다. 파일에 쓰지 않는 것은 DuckDB의 HNSW 영속화가 실험 기능이기 때문이다. 파일을 다시 열면 그 컬렉션의 첫 검색 때 다시 만든다(5만 행 × 512차원 기준 약 1.4초).
 * `INGEST`/`DELETE`는 커밋 뒤 인덱스에도 반영된다. `DROP COLLECTION`은 인덱스 설정도 지운다. `DROP VECTOR INDEX` 뒤에는 결과가 정확 검색과 같다.
 * 없는 컬렉션이면 "does not exist" 에러다. `vss` 확장을 불러올 수 없으면(오프라인 등) `CREATE`는 에러이고, 이미 켜진 파일은 정확 검색으로 동작한다.

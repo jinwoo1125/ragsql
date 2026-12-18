@@ -184,8 +184,9 @@ def _measure_vector_index(
     The mock embedder's sparse hash vectors are a hard case for HNSW (most pairs have cosine
     0, so the graph has little to follow); real embeddings score much higher.
 
-    Backend only, unfiltered `SIMILAR TO` (the one shape the index serves). Returns a table
-    row, or None when DuckDB's vss extension cannot be loaded. Leaves the index off.
+    Backend only, unfiltered `SIMILAR TO` (filtered searches with real embeddings are in
+    `run_vector_index.py`). Returns a table row, or None when DuckDB's vss extension cannot
+    be loaded. Leaves the index off.
     """
     plans = [
         build_plan(parse(f"SELECT * FROM bench WHERE content SIMILAR TO '{c.query}' LIMIT {limit}"))

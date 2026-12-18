@@ -16,6 +16,7 @@ import pytest
 from ragsql import Engine, PlanError, VectorIndexResult, build_plan, parse
 from ragsql.ast import VectorIndexStatement
 from ragsql.backends import ChunkRecord, CostConfig, DuckDBBackend, SearchHit
+from ragsql.backends import duckdb as duckdb_backend
 from ragsql.cli import format_result
 from ragsql.engine import ExplainResult, QueryResult
 from ragsql.planner import DeletePlan, SelectPlan, VectorIndexPlan
@@ -149,19 +150,23 @@ def test_a_stored_vector_finds_itself_first() -> None:
 
 
 @needs_vss
-def test_only_unfiltered_similar_with_a_limit_uses_the_index() -> None:
+def test_which_searches_use_the_index() -> None:
     backend = _backend()
     backend.set_vector_index("kb", True)
     assert backend.explain_path(_similar(5)) == "hnsw (approximate, rows=400)"
     assert "array_cosine_distance" in backend.explain_sql(_similar(5))
+    filtered = _similar(5, where="category = 'hr'")  # prefilter (#61)
+    assert backend.explain_path(filtered) == "hnsw filtered (approximate, rows=400)"
+    assert "CASE WHEN" in backend.explain_sql(filtered)
     q = _queries(1)[0]
     exact_backend = _backend()
     for plan in (
-        _similar(5, where="category = 'hr'"),  # prefilter
         _plan(
             "SELECT * FROM kb WHERE category = 'hr' AND content SIMILAR TO 'q' LIMIT 5",
             optimize=False,  # postfilter
         ),
+        _similar(5, where="content LIKE 'chunk 1%'"),  # content is not in the shadow table
+        _similar(5, where="NOT (category = 'hr' OR content = 'x')"),
         _plan("SELECT * FROM kb WHERE content SIMILAR TO 'q'"),  # no candidate limit
         _plan("SELECT * FROM kb WHERE content HYBRID MATCH 'chunk' LIMIT 5"),
     ):
@@ -176,6 +181,117 @@ def test_only_unfiltered_similar_with_a_limit_uses_the_index() -> None:
     assert len(backend.query(rerank, q)) == 20
     keyword = _plan("SELECT * FROM kb WHERE content KEYWORD MATCH 'chunk' LIMIT 5")
     assert backend.query(keyword) == exact_backend.query(keyword)
+
+
+# --- filtered search (#61) --------------------------------------------------------------
+
+
+def _rich_chunks(n: int = 600) -> list[ChunkRecord]:
+    """Metadata of every JSON type, with keys sometimes absent or null."""
+    rng = random.Random(3)
+    out = []
+    for i, vec in enumerate(_vectors(n, seed=11)):
+        meta: dict[str, object] = {}
+        if rng.random() < 0.8:
+            meta["category"] = rng.choice(["hr", "eng", "fin"])
+        if rng.random() < 0.7:
+            meta["year"] = rng.choice([2022, 2023, 2024, 2025])
+        if rng.random() < 0.5:
+            meta["flag"] = rng.random() < 0.5
+        if rng.random() < 0.3:
+            meta["x"] = None
+        source = rng.choice(["a.md", "b.md", "x.md"])
+        out.append(ChunkRecord(f"c{i:04d}", f"d{i:04d}", source, f"chunk {i}", vec, meta))
+    return out
+
+
+FILTERS = [
+    "category = 'hr'",
+    "year >= 2024",
+    "flag = TRUE",
+    "category != 'hr'",
+    "category IN ('hr', 'fin')",
+    "category IS NULL",
+    "category IS NOT NULL",
+    "x IS NULL",
+    "category LIKE 'h%'",
+    "category NOT LIKE 'h%'",
+    "NOT category = 'hr'",
+    "(category = 'hr' OR year > 2023)",
+    "(category = 'hr' OR year > 2023) AND NOT flag = FALSE",
+    "category = 'hr' AND year = 2024 AND flag = FALSE",
+    "source = 'x.md'",
+    "doc_id LIKE 'd01%'",
+    "chunk_id IN ('c0001', 'c0002', 'c0300')",
+]
+
+
+@needs_vss
+@pytest.mark.parametrize("where", FILTERS)
+def test_filtered_search_uses_the_index_and_matches_exact_search(where: str) -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("kb", _rich_chunks())
+    exact_backend = DuckDBBackend()
+    exact_backend.upsert_chunks("kb", _rich_chunks())
+    backend.set_vector_index("kb", True)
+    plan = _similar(10, where=where)
+    assert backend.explain_path(plan) == "hnsw filtered (approximate, rows=600)"
+    # DuckDB really answers it with the index: a shape it pushes into the table scan instead
+    # would silently be a full scan under an "hnsw" label.
+    sql, params = duckdb_backend._ann_sql(plan, DIM)
+    q = _queries(1)[0]
+    explained = backend._conn.execute("EXPLAIN " + sql, [*params, q, 10]).fetchall()
+    assert "Hnsw Index Scan" in "".join(str(r[1]) for r in explained), where
+    matching = {
+        h.chunk_id for h in exact_backend.query(_plan(f"SELECT * FROM kb WHERE {where} LIMIT 1000"))
+    }
+    found = total = 0
+    for q in _queries():
+        hits = backend.query(plan, q)
+        ex = exact_backend.query(plan, q)
+        assert len(hits) == len(ex) == min(10, len(matching))  # never short
+        assert {h.chunk_id for h in hits} <= matching  # every row passes the filter
+        scores = {h.chunk_id: h.score for h in ex}
+        exact_all = {
+            h.chunk_id: h.score
+            for h in exact_backend.query(
+                _plan(f"SELECT * FROM kb WHERE {where} AND content SIMILAR TO 'q'"), q
+            )
+        }
+        assert all(h.score == exact_all[h.chunk_id] for h in hits)  # exact scores
+        assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+        found += len(set(_ids(hits)) & set(scores))
+        total += len(ex)
+    assert found / total >= 0.9
+
+
+@needs_vss
+def test_a_filter_matching_fewer_than_k_rows_returns_all_of_them() -> None:
+    backend = _backend()
+    exact_backend = _backend()
+    backend.set_vector_index("kb", True)
+    plan = _similar(10, where="doc_id = 'd001'")  # four chunks
+    for q in _queries():
+        hits = backend.query(plan, q)
+        assert hits == exact_backend.query(plan, q) and len(hits) == 4
+    none = _similar(10, where="category = 'nope'")
+    assert backend.query(none, _queries(1)[0]) == []
+
+
+@needs_vss
+def test_reingested_metadata_reaches_the_filtered_index() -> None:
+    backend = _backend()
+    backend.set_vector_index("kb", True)
+    target = [5.0] * DIM
+    plan = _similar(3, where="category = 'fin'")
+    assert backend.query(plan, target) == []
+    moved = ChunkRecord("c0001", "d000", "new.md", "moved", tuple(target), {"category": "fin"})
+    backend.upsert_chunks("kb", [moved])
+    assert _ids(backend.query(plan, target)) == ["c0001"]
+    assert _ids(backend.query(_similar(3, where="source = 'new.md'"), target)) == ["c0001"]
+    # The rest of the document is gone, so the old 'hr'/'eng' chunks no longer match either.
+    old = _similar(400, where="doc_id = 'd000'")
+    assert _ids(backend.query(old, target)) == ["c0001"]
 
 
 @needs_vss
