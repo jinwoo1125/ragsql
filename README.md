@@ -537,7 +537,7 @@ Each cell is average latency / recall@10. "Auto" is the default, with the path i
 | 100 clusters | same | 1.4% | 16.3 ms | 15.7 ms / 1.000 (mostly exact) | 11.9 ms / 1.000 | 12.3 ms / 1.000 |
 | 100 clusters | far | 0.4% | 16.0 ms | 16.3 ms / 1.000 (mostly exact) | 23.4 ms / 1.000 | 29.6 ms / 1.000 |
 
-- **Random and same-cluster filters:** over-fetch is 2–4× faster than filtered HNSW, for recall 0.990–0.996 against 0.992–1.000.
+- **Random and same-cluster filters:** over-fetch is about 2× faster than filtered HNSW (1.9–2.6×), for recall 0.990–0.996 against 0.992–1.000.
 - **Below 2%:** exact search is as fast as anything that is safe for every filter.
 - **Index build is not deterministic:** recall moves by about ±0.005 between runs, for filtered HNSW and unfiltered search alike.
 
