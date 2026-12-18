@@ -58,6 +58,12 @@ _SHADOW_COLUMNS = "chunk_id, doc_id, source, metadata"
 # written to the .duckdb file (DuckDB's HNSW persistence is experimental), so it is rebuilt
 # from the collection table on first use after the file is opened.
 _VEC_DB = "ragsql_vec"
+# A filtered HNSW search estimates its filter's selectivity on a fixed random sample of
+# this many shadow rows (#66), rebuilt after every write.
+_SELECTIVITY_SAMPLE_ROWS = 2000
+# Over-fetch asks the unfiltered index for this many times the candidates the estimated
+# selectivity predicts it needs (#66).
+_OVERFETCH_FACTOR = 2
 
 
 @dataclass(frozen=True)
@@ -75,10 +81,29 @@ class CostConfig:
     `hnsw_ef_search`: how many candidates an HNSW search (CREATE VECTOR INDEX, #12) keeps
     while walking the graph. DuckDB's default is 64; 256 lifted recall@10 on hard random
     vectors from 0.70 to 0.96 for about 10% more time, so it is the default here.
+
+    A filtered `SIMILAR TO` on an indexed collection takes one of three paths (#66),
+    chosen per query from the filter's selectivity, which is estimated on a sample:
+
+    - At or above `hnsw_overfetch_min_selectivity`, over-fetch. An unfiltered index search
+      returns about 2k / selectivity candidates, capped at `hnsw_overfetch_max_candidates`.
+      The filter is applied while they are rescored.
+    - At or above `hnsw_filtered_min_selectivity`, filtered HNSW. The filter is evaluated
+      inside the index search (#61).
+    - Below both, exact search.
+
+    On 50k real embeddings, over-fetch was 2-3x faster than filtered HNSW from 50% down to
+    5% selectivity. Its recall@10 was 0.992-0.998, against 0.996-1.000 for filtered HNSW.
+    At 1% selectivity, exact search beat filtered HNSW. A threshold above 1 turns that path
+    off. Whatever the path, a search that comes up short is rerun exactly, so results are
+    never short.
     """
 
     single_scan_max_rows: int = 500
     hnsw_ef_search: int = 256
+    hnsw_overfetch_min_selectivity: float = 0.05
+    hnsw_filtered_min_selectivity: float = 0.02
+    hnsw_overfetch_max_candidates: int = 2000
 
     def __post_init__(self) -> None:
         if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
@@ -87,6 +112,13 @@ class CostConfig:
         if type(self.hnsw_ef_search) is not int or self.hnsw_ef_search < 1:
             got = self.hnsw_ef_search
             raise ValueError(f"hnsw_ef_search must be a positive int, got {got!r}")
+        for name in ("hnsw_overfetch_min_selectivity", "hnsw_filtered_min_selectivity"):
+            got = getattr(self, name)
+            if type(got) not in (int, float) or not 0 <= got < float("inf"):
+                raise ValueError(f"{name} must be a non-negative number, got {got!r}")
+        got = self.hnsw_overfetch_max_candidates
+        if type(got) is not int or got < 1:
+            raise ValueError(f"hnsw_overfetch_max_candidates must be a positive int, got {got!r}")
 
 
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
@@ -125,6 +157,10 @@ def _vec_table(collection: str) -> str:
     return f'{_VEC_DB}."vec_{_validate_ident(collection)}"'
 
 
+def _vec_sample_table(collection: str) -> str:
+    return f'{_VEC_DB}."vsample_{_validate_ident(collection)}"'
+
+
 def _filter_columns(pred: Predicate) -> set[str]:
     """Every column a metadata filter reads (built-in columns or metadata keys)."""
     if isinstance(pred, BoolExpr):
@@ -149,18 +185,19 @@ def _uses_hnsw(plan: SelectPlan) -> bool:
     return plan.filter_mode != "postfilter" and "content" not in _filter_columns(pred)
 
 
-def _ann_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
-    """Stage 1 of an HNSW search: the approximate top `candidate_limit` chunk_ids.
+def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[str, list[Any]]:
+    """Stage 1 of an HNSW search: the approximate top-N chunk_ids.
 
-    Returns the SQL and the filter's params; query() binds the query embedding and then the
-    limit after them. Selecting only chunk_id (not the distance) keeps the statement in the
-    shape DuckDB's HNSW optimizer rewrites into an index scan. The filter is wrapped in
+    Returns the SQL and the filter's params; the caller binds the query embedding and then
+    the limit after them. `with_filter=False` leaves the filter out (over-fetch, #66).
+    Selecting only chunk_id (not the distance) keeps the statement in the shape DuckDB's
+    HNSW optimizer rewrites into an index scan. The filter is wrapped in
     CASE: DuckDB 2.0 pushes a bare conjunction (e.g. the `json_type(..) AND value = ?` of
     a comparison) into the table scan, and the index scan is then not chosen at all.
     """
     where_sql = ""
     params: list[Any] = []
-    if plan.metadata_filter is not None:
+    if with_filter and plan.metadata_filter is not None:
         clause, params = _compile_predicate(plan.metadata_filter)
         where_sql = f" WHERE CASE WHEN {clause} THEN TRUE ELSE FALSE END"
     sql = (
@@ -770,6 +807,7 @@ class DuckDBBackend:
         self._vss_ok: bool | None = None
         self._vss_error = ""
         self._vec_built: set[str] = set()
+        self._vec_sampled: set[str] = set()  # collections whose selectivity sample is current
         self._cached_flags: dict[str, bool] = {}  # vector_index per collection
         # Collection tables written before EXPAND WINDOW lack chunk_index. Migrate them here,
         # not on the next upsert, so an older file can be queried right away; their NULL
@@ -1168,16 +1206,66 @@ class DuckDBBackend:
             "WITH (metric = 'cosine')"
         )
         self._vec_built.add(collection)
+        self._vec_sampled.discard(collection)
         return True
+
+    def _selectivity(self, plan: SelectPlan) -> float:
+        """The share of rows the filter keeps, measured on a fixed sample of the shadow (#66).
+
+        The sample is a reservoir of `_SELECTIVITY_SAMPLE_ROWS` rows, drawn with a fixed seed
+        after the shadow is built or written to. A collection no larger than the sample is
+        measured exactly.
+        """
+        assert plan.metadata_filter is not None
+        sample = _vec_sample_table(plan.collection)
+        if plan.collection not in self._vec_sampled:
+            self._conn.execute(
+                f"CREATE OR REPLACE TABLE {sample} AS SELECT {_SHADOW_COLUMNS} "
+                f"FROM {_vec_table(plan.collection)} "
+                f"USING SAMPLE reservoir({_SELECTIVITY_SAMPLE_ROWS} ROWS) REPEATABLE (66)"
+            )
+            self._vec_sampled.add(plan.collection)
+        clause, params = _compile_predicate(plan.metadata_filter)
+        row = self._conn.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {clause}), COUNT(*) FROM {sample}", params
+        ).fetchone()
+        return row[0] / row[1] if row and row[1] else 0.0
+
+    def _hnsw_route(self, plan: SelectPlan) -> tuple[int, str, float | None, int | None] | None:
+        """(dim, path, selectivity, over-fetch candidates) for an indexed search, else None.
+
+        The path is "hnsw" (no filter), "overfetch", "filtered" or "exact" (#66).
+        """
+        dim = self._hnsw_ready(plan)
+        if dim is None:
+            return None
+        if plan.metadata_filter is None:
+            return dim, "hnsw", None, None
+        if not self._ensure_shadow(plan.collection):
+            return dim, "exact", None, None
+        cfg = self.cost_config
+        sel = self._selectivity(plan)
+        k = plan.candidate_limit
+        assert k is not None
+        if sel >= cfg.hnsw_overfetch_min_selectivity:
+            cap = cfg.hnsw_overfetch_max_candidates
+            m = max(k, min(math.ceil(_OVERFETCH_FACTOR * k / sel), cap) if sel > 0 else cap)
+            return dim, "overfetch", sel, m
+        if sel >= cfg.hnsw_filtered_min_selectivity:
+            return dim, "filtered", sel, None
+        return dim, "exact", sel, None
 
     def _drop_shadow(self, collection: str) -> None:
         self._vec_built.discard(collection)
+        self._vec_sampled.discard(collection)
         self._cached_flags.pop(collection, None)
         if self._vss_ok:
             self._conn.execute(f"DROP TABLE IF EXISTS {_vec_table(collection)}")
+            self._conn.execute(f"DROP TABLE IF EXISTS {_vec_sample_table(collection)}")
 
     def _sync_shadow(self, collection: str, statements: list[str], params: list[Any]) -> None:
         """Apply a committed write to the shadow table; on failure rebuild it on next use."""
+        self._vec_sampled.discard(collection)  # the selectivity sample is redrawn lazily
         try:
             for sql in statements:
                 self._conn.execute(sql, params if "?" in sql else [])
@@ -1185,55 +1273,100 @@ class DuckDBBackend:
             self._drop_shadow(collection)
 
     def _query_hnsw(
-        self, plan: SelectPlan, dim: int, query_embedding: list[float]
+        self,
+        plan: SelectPlan,
+        route: tuple[int, str, float | None, int | None],
+        query_embedding: list[float],
     ) -> list[SearchHit] | None:
         """Approximate top k by HNSW, rescored exactly; None to fall back to the exact path.
 
         The candidates are rescored with the same DOUBLE cosine the exact path uses and
         ordered by (score desc, rowid asc), so scores and tie order match exact search: only
-        which rows make the top k is approximate.
+        which rows make the top k is approximate. Over-fetch (#66) applies the filter here,
+        on the main table, with the same compiled predicate as exact search.
         """
+        dim, path, _, overfetch = route
         k = plan.candidate_limit
         assert k is not None
-        if not any(query_embedding) or not self._ensure_shadow(plan.collection):
+        if path == "exact" or not self._ensure_shadow(plan.collection):
+            return None
+        if not any(query_embedding):
             # A zero query vector scores every row 0: exact search keeps scan order.
             return None
-        sql, params = _ann_sql(plan, dim)
-        ids = [str(r[0]) for r in self._conn.execute(sql, [*params, query_embedding, k]).fetchall()]
+        if path == "overfetch":
+            assert overfetch is not None and plan.metadata_filter is not None
+            sql, params = _ann_sql(plan, dim, with_filter=False)
+            limit = overfetch
+        else:
+            sql, params = _ann_sql(plan, dim)
+            limit = k
+        ids = [
+            str(r[0]) for r in self._conn.execute(sql, [*params, query_embedding, limit]).fetchall()
+        ]
         # Never return a short result. Without a filter, k rows exist unless the collection
         # is smaller. With one, how many rows match is unknown, so fewer than k candidates
         # always go to the exact path (which also returns a filter's every match when fewer
         # than k rows match).
         rows = self._row_count(plan.collection) or 0
-        if len(ids) < (k if plan.metadata_filter is not None else min(k, rows)):
+        if path == "filtered" and len(ids) < k or path == "hnsw" and len(ids) < min(k, rows):
             return None
+        where_sql, filter_params, limit_sql = "", [], ""
+        if path == "overfetch":
+            clause, filter_params = _compile_predicate(plan.metadata_filter)
+            where_sql = f" AND ({clause})"
+            limit_sql = " LIMIT ?"
+            filter_params = [*filter_params, k]
         table = f'"{_table_name(plan.collection)}"'
         scored = self._conn.execute(
             "SELECT chunk_id, doc_id, source, content, metadata, "
             "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
             "FROM (SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
             f"list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec FROM {table} "
-            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) ORDER BY vec_score DESC, _rid ASC",
-            [query_embedding, ids],
+            f"WHERE chunk_id IN (SELECT unnest(?::VARCHAR[])){where_sql}) "
+            f"ORDER BY vec_score DESC, _rid ASC{limit_sql}",
+            [query_embedding, ids, *filter_params],
         ).fetchall()
+        if path == "overfetch" and len(scored) < k:
+            return None  # too few candidates passed the filter: rerun exactly
         return [self._row_to_hit(r, score=float(r[5])) for r in scored]
 
     def explain_delete_sql(self, plan: DeletePlan) -> str:
         return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
 
     def explain_sql(self, plan: SelectPlan) -> str:
-        dim = self._hnsw_ready(plan)
-        if dim is not None:
-            return _ann_sql(plan, dim)[0]
+        route = self._hnsw_route(plan)
+        if route is not None and route[1] != "exact":
+            return _ann_sql(plan, route[0], with_filter=route[1] != "overfetch")[0]
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
 
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
-        if self._hnsw_ready(plan) is not None:
-            kind = "hnsw filtered" if plan.metadata_filter is not None else "hnsw"
-            return f"{kind} (approximate, rows={self._row_count(plan.collection)})"
+        route = self._hnsw_route(plan)
+        if route is not None:
+            _, path, sel, overfetch = route
+            rows = self._row_count(plan.collection)
+            if path == "hnsw":
+                return f"hnsw (approximate, rows={rows})"
+            if path == "overfetch":
+                return (
+                    f"hnsw over-fetch (approximate, selectivity~{sel:.3f}, "
+                    f"candidates={overfetch}, rows={rows})"
+                )
+            if path == "filtered":
+                return f"hnsw filtered (approximate, selectivity~{sel:.3f}, rows={rows})"
+            if sel is not None:
+                exact = self._exact_path(plan)
+                reason = (
+                    f"exact (selectivity~{sel:.3f} < "
+                    f"{self.cost_config.hnsw_filtered_min_selectivity:g})"
+                )
+                return f"{reason}, {exact}" if exact else reason
+        return self._exact_path(plan)
+
+    def _exact_path(self, plan: SelectPlan) -> str | None:
+        """The exact path: a two-stage plan or a single scan (#59); None if neither applies."""
         use_postings = self._uses_postings(plan)
         pushed = _pushes_down_topk(plan)
         if not (pushed or _late_materializes(plan, use_postings)):
@@ -1306,9 +1439,9 @@ class DuckDBBackend:
                     f"(check your embedding provider/model)"
                 )
             vector = [float(x) for x in query_embedding]
-            dim = self._hnsw_ready(plan)
-            if dim is not None:
-                hnsw_hits = self._query_hnsw(plan, dim, vector)
+            route = self._hnsw_route(plan)
+            if route is not None:
+                hnsw_hits = self._query_hnsw(plan, route, vector)
                 if hnsw_hits is not None:
                     return hnsw_hits
             params = [vector, *params]

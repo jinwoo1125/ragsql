@@ -80,8 +80,10 @@ def _ids(hits: list[SearchHit]) -> list[str]:
     return [h.chunk_id for h in hits]
 
 
-def _backend(path: str = ":memory:", n: int = 400) -> DuckDBBackend:
-    backend = DuckDBBackend(path)
+def _backend(
+    path: str = ":memory:", n: int = 400, cost_config: CostConfig | None = None
+) -> DuckDBBackend:
+    backend = DuckDBBackend(path, cost_config=cost_config)
     backend.upsert_chunks("kb", _chunks(n))
     return backend
 
@@ -155,9 +157,17 @@ def test_which_searches_use_the_index() -> None:
     backend.set_vector_index("kb", True)
     assert backend.explain_path(_similar(5)) == "hnsw (approximate, rows=400)"
     assert "array_cosine_distance" in backend.explain_sql(_similar(5))
-    filtered = _similar(5, where="category = 'hr'")  # prefilter (#61)
-    assert backend.explain_path(filtered) == "hnsw filtered (approximate, rows=400)"
-    assert "CASE WHEN" in backend.explain_sql(filtered)
+    filtered = _similar(5, where="category = 'hr'")  # prefilter (#61), half the rows (#66)
+    assert backend.explain_path(filtered) == (
+        "hnsw over-fetch (approximate, selectivity~0.500, candidates=20, rows=400)"
+    )
+    assert "CASE WHEN" not in backend.explain_sql(filtered)  # the index search is unfiltered
+    forced = _backend(cost_config=FILTERED_ONLY)
+    forced.set_vector_index("kb", True)
+    assert forced.explain_path(filtered) == (
+        "hnsw filtered (approximate, selectivity~0.500, rows=400)"
+    )
+    assert "CASE WHEN" in forced.explain_sql(filtered)
     q = _queries(1)[0]
     exact_backend = _backend()
     for plan in (
@@ -205,6 +215,12 @@ def _rich_chunks(n: int = 600) -> list[ChunkRecord]:
     return out
 
 
+# Force one filtered path (#66): over-fetch off and no selectivity is too low, or over-fetch
+# for every selectivity.
+FILTERED_ONLY = CostConfig(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=0)
+OVERFETCH_ONLY = CostConfig(hnsw_overfetch_min_selectivity=0)
+PATHS = {"hnsw filtered": FILTERED_ONLY, "hnsw over-fetch": OVERFETCH_ONLY}
+
 FILTERS = [
     "category = 'hr'",
     "year >= 2024",
@@ -227,18 +243,21 @@ FILTERS = [
 
 
 @needs_vss
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("where", FILTERS)
-def test_filtered_search_uses_the_index_and_matches_exact_search(where: str) -> None:
-    backend = DuckDBBackend()
+def test_filtered_search_uses_the_index_and_matches_exact_search(where: str, path: str) -> None:
+    backend = DuckDBBackend(cost_config=PATHS[path])
     backend.upsert_chunks("kb", _rich_chunks())
     exact_backend = DuckDBBackend()
     exact_backend.upsert_chunks("kb", _rich_chunks())
     backend.set_vector_index("kb", True)
     plan = _similar(10, where=where)
-    assert backend.explain_path(plan) == "hnsw filtered (approximate, rows=600)"
+    explained_path = backend.explain_path(plan)
+    assert explained_path is not None and explained_path.startswith(path + " (approximate, ")
+    assert explained_path.endswith(", rows=600)")
     # DuckDB really answers it with the index: a shape it pushes into the table scan instead
     # would silently be a full scan under an "hnsw" label.
-    sql, params = duckdb_backend._ann_sql(plan, DIM)
+    sql, params = duckdb_backend._ann_sql(plan, DIM, with_filter=path == "hnsw filtered")
     q = _queries(1)[0]
     explained = backend._conn.execute("EXPLAIN " + sql, [*params, q, 10]).fetchall()
     assert "Hnsw Index Scan" in "".join(str(r[1]) for r in explained), where
@@ -279,8 +298,9 @@ def test_a_filter_matching_fewer_than_k_rows_returns_all_of_them() -> None:
 
 
 @needs_vss
-def test_reingested_metadata_reaches_the_filtered_index() -> None:
-    backend = _backend()
+@pytest.mark.parametrize("path", PATHS)
+def test_reingested_metadata_reaches_the_filtered_index(path: str) -> None:
+    backend = _backend(cost_config=PATHS[path])
     backend.set_vector_index("kb", True)
     target = [5.0] * DIM
     plan = _similar(3, where="category = 'fin'")
@@ -292,6 +312,89 @@ def test_reingested_metadata_reaches_the_filtered_index() -> None:
     # The rest of the document is gone, so the old 'hr'/'eng' chunks no longer match either.
     old = _similar(400, where="doc_id = 'd000'")
     assert _ids(backend.query(old, target)) == ["c0001"]
+
+
+def _bucket_backend(n: int = 600, cost_config: CostConfig | None = None) -> DuckDBBackend:
+    backend = DuckDBBackend(cost_config=cost_config)
+    backend.upsert_chunks(
+        "kb",
+        [
+            ChunkRecord(f"c{i:04d}", f"d{i:04d}", "s.md", f"chunk {i}", vec, {"bucket": i % 100})
+            for i, vec in enumerate(_vectors(n, seed=5))
+        ],
+    )
+    return backend
+
+
+@needs_vss
+def test_the_filter_selectivity_picks_the_path() -> None:
+    backend = _bucket_backend()
+    exact_backend = _bucket_backend()
+    backend.set_vector_index("kb", True)
+    cases = {
+        "bucket < 50": "hnsw over-fetch (approximate, selectivity~0.500, candidates=40, rows=600)",
+        "bucket < 5": "hnsw over-fetch (approximate, selectivity~0.050, candidates=400, rows=600)",
+        "bucket < 3": "hnsw filtered (approximate, selectivity~0.030, rows=600)",
+        "bucket < 1": "exact (selectivity~0.010 < 0.02), top-k pushdown (rows=600 > 500)",
+        "bucket < 0": "exact (selectivity~0.000 < 0.02), top-k pushdown (rows=600 > 500)",
+    }
+    for where, expected in cases.items():
+        plan = _similar(10, where=where)
+        assert backend.explain_path(plan) == expected
+        is_exact = expected.startswith("exact")
+        assert ("array_cosine_distance" in backend.explain_sql(plan)) is not is_exact
+        for q in _queries():
+            hits = backend.query(plan, q)
+            ex = exact_backend.query(plan, q)
+            assert len(hits) == len(ex)  # never short
+            if is_exact:
+                assert hits == ex
+    # The candidate count is capped, and a threshold above 1 turns over-fetch off.
+    capped = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_max_candidates=100))
+    capped.set_vector_index("kb", True)
+    assert "candidates=100," in str(capped.explain_path(_similar(10, where="bucket < 5")))
+    off = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_min_selectivity=1.5))
+    off.set_vector_index("kb", True)
+    assert str(off.explain_path(_similar(10, where="bucket < 50"))).startswith("hnsw filtered")
+
+
+@needs_vss
+def test_writes_redraw_the_selectivity_sample() -> None:
+    backend = _bucket_backend()
+    backend.set_vector_index("kb", True)
+    plan = _similar(10, where="bucket < 1")
+    assert str(backend.explain_path(plan)).startswith("exact (selectivity~0.010")
+    backend.upsert_chunks(
+        "kb",
+        [
+            ChunkRecord(f"c{i:04d}", f"d{i:04d}", "s.md", f"chunk {i}", vec, {"bucket": 0})
+            for i, vec in enumerate(_vectors(300, seed=5))
+        ],
+    )
+    assert backend.explain_path(plan) == (
+        "hnsw over-fetch (approximate, selectivity~0.505, candidates=40, rows=600)"
+    )
+    delete = build_plan(parse("DELETE FROM kb WHERE bucket = 0"))
+    assert isinstance(delete, DeletePlan)
+    backend.delete_chunks(delete)
+    assert str(backend.explain_path(plan)).startswith("exact (selectivity~0.000")
+
+
+@needs_vss
+def test_over_fetch_that_comes_up_short_reruns_exactly() -> None:
+    # Every row passes, but the filter keeps only rows far from the query: an unfiltered
+    # search over-fetching a few candidates finds none of them.
+    backend = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_max_candidates=10))
+    exact_backend = _bucket_backend()
+    backend.set_vector_index("kb", True)
+    q = list(_vectors(600, seed=5)[0])
+    near = {h.chunk_id for h in exact_backend.query(_similar(300), q)}
+    where = "NOT chunk_id IN (" + ", ".join(f"'{c}'" for c in sorted(near)) + ")"
+    plan = _similar(10, where=where)
+    assert str(backend.explain_path(plan)).startswith("hnsw over-fetch")
+    hits = backend.query(plan, q)
+    assert hits == exact_backend.query(plan, q) and len(hits) == 10
+    assert not {h.chunk_id for h in hits} & near
 
 
 @needs_vss
@@ -425,6 +528,21 @@ def test_without_vss_create_fails_and_an_existing_index_falls_back(
 def test_cost_config_rejects_bad_ef_search(bad: object) -> None:
     with pytest.raises(ValueError, match="hnsw_ef_search"):
         CostConfig(hnsw_ef_search=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field", ["hnsw_overfetch_min_selectivity", "hnsw_filtered_min_selectivity"]
+)
+@pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf"), True, "0.05", None])
+def test_cost_config_rejects_bad_selectivity_thresholds(field: str, bad: object) -> None:
+    with pytest.raises(ValueError, match=field):
+        CostConfig(**{field: bad})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "2000"])
+def test_cost_config_rejects_bad_overfetch_cap(bad: object) -> None:
+    with pytest.raises(ValueError, match="hnsw_overfetch_max_candidates"):
+        CostConfig(hnsw_overfetch_max_candidates=bad)  # type: ignore[arg-type]
 
 
 # --- engine and CLI ---------------------------------------------------------------------
