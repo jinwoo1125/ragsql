@@ -953,6 +953,23 @@ class DuckDBBackend:
         ).fetchall()
         return [(str(d), str(s)) for d, s in rows]
 
+    def stored_embeddings(
+        self, collection: str, contents: Sequence[str]
+    ) -> dict[str, tuple[float, ...]]:
+        """Stored embedding for each of `contents` already in the collection, keyed by content.
+
+        Lets `INGEST` re-embed only chunks whose text changed (#79). Every row of a collection
+        was embedded with its one recorded model, so equal text means an equal embedding.
+        """
+        if not contents or not self._collection_exists(collection):
+            return {}
+        rows = self._conn.execute(
+            f'SELECT DISTINCT ON (content) content, embedding FROM "{_table_name(collection)}" '
+            "WHERE content IN (SELECT unnest(?::VARCHAR[]))",
+            [sorted(set(contents))],
+        ).fetchall()
+        return {str(content): tuple(float(x) for x in emb) for content, emb in rows}
+
     def _collection_exists(self, collection: str) -> bool:
         _validate_ident(collection)
         row = self._conn.execute(

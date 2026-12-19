@@ -153,6 +153,15 @@ class StorageBackend(Protocol):
         """
         ...
 
+    def stored_embeddings(
+        self, collection: str, contents: Sequence[str]
+    ) -> dict[str, tuple[float, ...]]:
+        """Embeddings already stored for these chunk texts, keyed by text (#79).
+
+        Optional: without it, `INGEST` embeds every chunk.
+        """
+        ...
+
     def show_collections(self) -> list[CollectionInfo]: ...
 
     def drop_collection(self, collection: str) -> bool: ...

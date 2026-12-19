@@ -141,8 +141,8 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 ### SQL 한눈에 보기
 
 ```sql
--- 파일 적재. 다시 적재한 파일은 청크가 교체되고, SYNC를 붙이면 이 패턴에서
--- 디스크에서 지워진 파일의 청크도 정리합니다.
+-- 파일 적재. 다시 적재한 파일은 청크가 교체되지만 바뀐 청크만 다시 임베딩하고,
+-- SYNC를 붙이면 이 패턴에서 디스크에서 지워진 파일의 청크도 정리합니다.
 INGEST FROM 'examples/sample_docs/*.md' INTO kb
   CHUNK BY (size = 300, overlap = 40)
   WITH METADATA (category = 'policy', year = 2026)
@@ -174,6 +174,7 @@ CREATE VECTOR INDEX ON kb;
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
 | 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
+| 다시 적재 | `INGEST` 재실행(`SYNC` 유무 무관) | 텍스트가 바뀐 청크만 다시 임베딩하고, 바뀌지 않은 청크는 저장된 임베딩을 재사용합니다. 재사용 전에 그중 하나를 다시 임베딩해 값이 같은지 확인합니다. `--provider local`로 파일 77개(청크 1,967개)를 다시 적재하면, 바뀐 것이 없을 때 0.54초, 절반을 고쳤을 때 1.38초가 걸렸습니다. 전체를 다시 임베딩하면 34초입니다(`benchmarks/run_incremental.py`). |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
 전체 문법과 의미는 [`docs/spec.md`](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md)에 있습니다.

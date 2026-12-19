@@ -123,6 +123,8 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
             f"Ingested {result.chunks_inserted} chunk(s) from {result.files_loaded} file(s) "
             f"into '{result.collection}' (embed_model={result.embed_model})."
         )
+        if result.chunks_reused:
+            text += f" Reused {result.chunks_reused} unchanged chunk embedding(s)."
         if result.documents_pruned:
             text += f" Pruned {result.documents_pruned} document(s) whose files were deleted."
         return text
