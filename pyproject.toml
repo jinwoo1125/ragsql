@@ -48,6 +48,10 @@ dev = [
 pdf = [
     "pypdf>=5.0.0",
 ]
+# Every optional document parser (#83). DOCX, PPTX and XLSX need nothing beyond the core.
+docs = [
+    "pypdf>=5.0.0",
+]
 local = [
     "fastembed>=0.10.0",
 ]

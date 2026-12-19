@@ -1531,6 +1531,9 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+docs = [
+    { name = "pypdf" },
+]
 local = [
     { name = "fastembed" },
 ]
@@ -1550,11 +1553,12 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0.0" },
     { name = "pathspec", specifier = ">=0.12.1" },
     { name = "pypdf", marker = "extra == 'dev'", specifier = ">=5.0.0" },
+    { name = "pypdf", marker = "extra == 'docs'", specifier = ">=5.0.0" },
     { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=5.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.0" },
 ]
-provides-extras = ["mcp", "dev", "pdf", "local"]
+provides-extras = ["mcp", "dev", "pdf", "docs", "local"]
 
 [[package]]
 name = "referencing"

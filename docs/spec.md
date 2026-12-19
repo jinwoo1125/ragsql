@@ -42,11 +42,16 @@ INTO <collection>
 [CHUNK BY (size = <int>, overlap = <int>)]
 [EMBED USING '<model>']
 [WITH METADATA (<key> = <literal>, ...)]
+[WITH (respect_gitignore = <bool>)]
 [SYNC];
 ```
 
 * 기본값: `size = 500`, `overlap = 50`, `model = 엔진 기본 임베딩 모델`
-* 지원 형식(확장자 기준): UTF-8 텍스트(`.md`, `.txt` 등), `.html`/`.htm`(보이는 텍스트만), `.jsonl`(레코드별 `"text"`/`"content"` 필드, 레코드 단위로 청킹), `.pdf`(`ragsql[pdf]` extra 필요), 소스코드(최상위 블록 단위 청킹)
+* 지원 형식(확장자 기준): UTF-8 텍스트(`.md`, `.txt` 등), `.html`/`.htm`(보이는 텍스트만), `.jsonl`(레코드별 `"text"`/`"content"` 필드, 레코드 단위로 청킹), `.pdf`(`ragsql[pdf]` 또는 `ragsql[docs]` extra 필요), `.docx`/`.pptx`/`.xlsx`(표준 라이브러리 zip+XML, 의존성 없음), 소스코드(최상위 블록 단위 청킹)
+* **로더 메타데이터(#83):** 로더가 청크마다 출처 정보를 넣는다. `.pdf`는 `page`(청크가 시작하는 페이지, 청크 경계는 이전과 같음), `.docx`는 `heading`(구역 제목), `.pptx`는 `slide`(발표 순서 번호, 슬라이드마다 따로 청킹), `.xlsx`는 `sheet`(시트 이름, 시트마다 따로 청킹), 소스코드는 `language`와 `symbol`(청크의 첫 정의 이름, 없으면 이어지는 정의). `WITH METADATA`에 같은 키가 있으면 그 값이 이긴다.
+* **코드 청킹:** `size`보다 긴 최상위 블록은 Python, JS/TS, Go, Java, Rust 등 주요 언어에서 안쪽 정의(메서드 등) 줄에서 나눈다. 바로 위의 데코레이터·주석 줄은 정의와 같이 간다. 정의를 찾지 못하거나 조각이 여전히 길면 슬라이딩 윈도우로 나눈다. `size` 이하 블록의 청크는 이전과 같다.
+* **제외 규칙(#83):** 와일드카드가 있는 패턴은 작업 디렉터리 아래 `.gitignore`(하위 디렉터리 것 포함, `!` 재포함 지원)와 기본 제외 목록(`ragsql.ignore.DEFAULT_IGNORES`)에 걸린 파일을 건너뛴다. 와일드카드 없는 경로는 항상 읽는다. `WITH (respect_gitignore = false)`로 끈다. 디스크에 있지만 제외 규칙에 걸리게 된 문서는 `SYNC`도 지우지 않는다(다시 읽지 않을 뿐). 맞은 파일이 모두 제외되면 이 옵션을 안내하는 `FileNotFoundError`가 난다. 결과의 `files_ignored`에 제외한 파일 수가 담긴다.
+* **읽을 수 없는 파일(#83):** UTF-8이 아닌 파일, 손상된 PDF·Office 파일, extra 없는 PDF, 크기 제한(10 MiB)을 넘는 파일은 건너뛰고 결과의 `files_skipped`에 `(source, 이유)`로 남긴다. 건너뛴 파일의 기존 청크는 지우지 않는다. 맞은 파일이 모두 실패하면 첫 오류를 그대로 낸다.
 * 다시 적재한 문서는 이전 청크를 모두 교체한다. 비어 있게 된 파일도 이전 청크가 지워진다.
 * **증분 임베딩(#79):** 다시 적재할 때 내용이 바뀌지 않은 청크는 컬렉션에 저장된 임베딩을 재사용하고, 바뀐 청크만 임베딩한다.
   * 같은 컬렉션 안에서 청크 텍스트가 같으면 재사용한다. 파일 이름이 바뀌거나 다른 문서로 옮겨진 텍스트도 해당된다.
@@ -318,11 +323,13 @@ ingest_stmt: "INGEST" "FROM" STRING "INTO" IDENT
              chunk_clause?
              embed_clause?
              metadata_clause?
+             ingest_options?
              "SYNC"?
 
 chunk_clause: "CHUNK" "BY" "(" kv_list ")"
 embed_clause: "EMBED" "USING" STRING
 metadata_clause: "WITH" "METADATA" "(" kv_list ")"
+ingest_options: "WITH" "(" kv_list ")"
 
 select_stmt: "SELECT" projection_list
              "FROM" IDENT

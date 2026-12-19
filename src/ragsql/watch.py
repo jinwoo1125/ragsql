@@ -19,10 +19,13 @@ from typing import TextIO
 from ragsql.chunker import CODE_SUFFIXES
 from ragsql.engine import Engine
 from ragsql.ignore import IgnoreRules
+from ragsql.office import OFFICE_SUFFIXES
 
 # Text formats the loaders read; anything else (images, archives, binaries) is skipped.
 WATCH_SUFFIXES = frozenset(
-    {".md", ".markdown", ".txt", ".rst", ".html", ".htm", ".jsonl", ".pdf"} | CODE_SUFFIXES
+    {".md", ".markdown", ".txt", ".rst", ".html", ".htm", ".jsonl", ".pdf"}
+    | OFFICE_SUFFIXES
+    | CODE_SUFFIXES
 )
 
 Snapshot = dict[str, tuple[int, int]]  # posix path relative to root -> (mtime_ns, size)

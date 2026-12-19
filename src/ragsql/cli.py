@@ -127,6 +127,13 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
             text += f" Reused {result.chunks_reused} unchanged chunk embedding(s)."
         if result.documents_pruned:
             text += f" Pruned {result.documents_pruned} document(s) whose files were deleted."
+        if result.files_ignored:
+            text += (
+                f" Ignored {result.files_ignored} file(s) by .gitignore or the default ignore list."
+            )
+        if result.files_skipped:
+            text += f" Skipped {len(result.files_skipped)} unreadable file(s):"
+            text += "".join(f"\n  - {source}: {reason}" for source, reason in result.files_skipped)
         return text
 
     if isinstance(result, CollectionsResult):

@@ -60,7 +60,7 @@ Relational databases are fast and easy to reason about because developers declar
 pip install ragsql
 # with the MCP server:
 pip install "ragsql[mcp]"
-# with PDF ingest:
+# with PDF ingest (or "ragsql[docs]" for every optional document parser):
 pip install "ragsql[pdf]"
 # with in-process embeddings (no server, no API key):
 pip install "ragsql[local]"
@@ -279,8 +279,17 @@ engine = Engine(reranker=MyReranker())
 | `.md`, `.txt`, any other UTF-8 text | Sliding-window chunks (prefers paragraph and whitespace breaks) |
 | `.html`, `.htm` | Visible text only (`<script>`, `<style>`, `<head>` dropped), one line per block element |
 | `.jsonl` | One record per line: its `"text"` or `"content"` string, else the whole JSON. Records are chunked separately, so no chunk mixes two records |
-| `.pdf` | Text of each page; needs `pip install "ragsql[pdf]"` |
-| Source code (`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp`, ...) | Whole top-level blocks (functions, classes) packed up to `size`; a block longer than `size` falls back to sliding windows |
+| `.pdf` | Text of each page; needs `pip install "ragsql[pdf]"` (or `ragsql[docs]`). Metadata: `page` (where the chunk starts) |
+| `.docx` | Paragraphs and tables, split into sections at headings. Metadata: `heading` |
+| `.pptx` | Text of each slide in presentation order, chunked per slide. Metadata: `slide` |
+| `.xlsx` | Each sheet as rows of tab-separated cells, chunked per sheet. Metadata: `sheet` |
+| Source code (`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp`, ...) | Whole top-level blocks (functions, classes) packed up to `size`. A longer block is split at its nested definitions (methods) for the common languages, then falls back to sliding windows. Metadata: `language`, `symbol` (the first definition in the chunk, or the one it continues) |
+
+DOCX, PPTX and XLSX are read with the standard library only (they are zip archives of XML), so they need no extra. Loader metadata is filterable like any other key (`WHERE slide = 3`, `WHERE language = 'go'`); `WITH METADATA` wins when it sets the same key.
+
+**Ignored files.** A wildcard pattern skips what `git` would ignore: `.gitignore` files under the working directory, plus a default list (`.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, lock files, `.duckdb` files). A file named without wildcards is always read, and `INGEST ... WITH (respect_gitignore = false)` turns the rules off. `INGEST ... SYNC` does not remove documents that are now ignored but still on disk: they are no longer re-read, and their stored chunks stay until you `DELETE` them.
+
+**Unreadable files.** A file that cannot be read (not UTF-8, a damaged PDF or Office file, a missing extra, over the size limit) is skipped and reported with its reason; the other files are still ingested. When every matched file fails, the statement fails with the first error.
 
 ### File Access Policy
 
@@ -314,7 +323,7 @@ uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --
 
 - **On start** every indexable file under the folder is ingested into the collection `files` (`--collection` to rename). Files deleted while the server was stopped are removed. With `--db`, a restart re-embeds only changed chunks (#79), so it is quick.
 - **While running** the folder is scanned every second (`--poll-interval`). New and edited files are re-ingested once they stop changing, and deleted or renamed ones are updated, so an edit is searchable within about two seconds. The first sync runs in the background, so the tools answer from the start.
-- **What is indexed:** text and code (`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `.pdf` with the `pdf` extra, and common source files). `.gitignore` files are respected, and a default list is skipped: `.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, `.obsidian`, lock files and `.duckdb` files.
+- **What is indexed:** text and code (`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `.pdf` with the `pdf` extra, `.docx`/`.pptx`/`.xlsx`, and common source files). `.gitignore` files are respected, and a default list is skipped: `.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, `.obsidian`, lock files and `.duckdb` files.
 - **Errors:** a file that cannot be read is reported once on stderr and skipped until it changes; the watcher keeps going.
 - **The embedder** is chosen with `--provider` as usual. `local` gives semantic search with no server; the default `mock` only matches words, and the server says so on start.
 - With `--watch`, `INGEST` paths in `execute` resolve against the watched folder, and `search` defaults to its collection.

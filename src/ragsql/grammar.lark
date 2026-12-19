@@ -21,10 +21,11 @@ delete_stmt: "DELETE"i "FROM"i IDENT where_clause?
 create_vector_index_stmt: "CREATE"i "VECTOR"i "INDEX"i "ON"i IDENT
 drop_vector_index_stmt: "DROP"i "VECTOR"i "INDEX"i "ON"i IDENT
 
-ingest_stmt: "INGEST"i "FROM"i STRING "INTO"i IDENT chunk_clause? embed_clause? metadata_clause? sync_flag?
+ingest_stmt: "INGEST"i "FROM"i STRING "INTO"i IDENT chunk_clause? embed_clause? metadata_clause? ingest_options? sync_flag?
 chunk_clause: "CHUNK"i "BY"i "(" kv_list ")"
 embed_clause: "EMBED"i "USING"i STRING
 metadata_clause: "WITH"i "METADATA"i "(" kv_list ")"
+ingest_options: "WITH"i "(" kv_list ")"
 sync_flag: "SYNC"i
 
 select_stmt: "SELECT"i projection_list "FROM"i IDENT where_clause? order_clause? limit_clause? rerank_clause? expand_clause?
