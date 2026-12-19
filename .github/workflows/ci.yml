@@ -42,3 +42,52 @@ jobs:
 
       - name: Run tests
         run: uv run --python ${{ matrix.python-version }} pytest
+
+  # Reference only (#81): a real fastembed model, so it depends on the Hugging Face Hub being
+  # reachable. continue-on-error keeps a download outage from failing the PR.
+  local-demo:
+    name: local demo from wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed-cache
+      PYTHONUTF8: "1"  # the demo prints Korean; a piped Windows stdout is cp1252 otherwise
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Cache the embedding model
+        uses: actions/cache@v6
+        with:
+          path: .fastembed-cache
+          key: fastembed-google-embeddinggemma-300m-v1-${{ runner.os }}
+
+      - name: Build the wheel and install it with the local extra
+        run: |
+          uv python install 3.12
+          uv build --wheel -o dist
+          uv venv --python 3.12 "$RUNNER_TEMP/demo-venv"
+          wheel=$(ls dist/*.whl)
+          uv pip install --python "$RUNNER_TEMP/demo-venv" "${wheel}[local]"
+
+      - name: Run ragsql demo outside the checkout
+        run: |
+          bin="$RUNNER_TEMP/demo-venv/bin"
+          [ -d "$RUNNER_TEMP/demo-venv/Scripts" ] && bin="$RUNNER_TEMP/demo-venv/Scripts"
+          cd "$RUNNER_TEMP"
+          "$bin/ragsql" demo | tee demo.txt
+          grep -q "embeddings: local google/embeddinggemma-300m" demo.txt
+          test "$(grep -c '^    1\..*<- answer' demo.txt)" -ge 2

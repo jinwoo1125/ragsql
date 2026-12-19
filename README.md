@@ -461,6 +461,28 @@ Cold queries, Optimizer OFF vs ON (category filter + Hybrid + `RERANK TOP 5`, `L
 
 > **Result**: the reranker lifts Recall@1 from 0.57–0.67 to 0.77, mostly in the `hard_negative` bucket (0.50–0.75 → 1.00). The optimizer's adaptive rerank skips 75% of reranker calls for **ΔRecall@1 −0.036** (one query: a keyword-stuffed decoy leads by more than the 15% gap, so the reranker that would have fixed it is skipped) and ΔRecall@3 0. These are mock providers (lexical feature hashing and overlap). The `paraphrase` bucket needs a semantic embedder or reranker, so it is excluded from the overall row above; `code_year` saturates at 1.00 because exact-token hashing tells `2025년`/`2026년` apart. Both buckets are meant for real embedders and rerankers (`--provider ollama|openai`, `--reranker cohere|jina`).
 
+With real embeddings: `--provider local` (default `google/embeddinggemma-300m`, mock reranker), against the mock embedder. All 28 queries; the last column is the `paraphrase` bucket alone:
+
+```bash
+pip install "ragsql[local]"
+uv run python benchmarks/run_hard_eval.py --provider local
+```
+
+| Strategy | Embedder | R@1 | R@3 | MRR@5 | NDCG@5 | Paraphrase MRR@5 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Vector (`SIMILAR TO`) | mock | 0.45 | 0.71 | 0.64 | 0.65 | 0.12 |
+| Vector (`SIMILAR TO`) | **local** | **0.70** | **0.91** | **0.91** | **0.87** | **0.58** |
+| Hybrid (0.6/0.4) | mock | 0.49 | 0.73 | 0.67 | 0.66 | 0.08 |
+| Hybrid (0.6/0.4) | **local** | 0.60 | 0.86 | 0.82 | 0.79 | 0.42 |
+
+- **Same scores as Ollama:** Ollama's `embeddinggemma` gives the same numbers (vector MRR@5 0.911), with no server.
+- **Hybrid scores below vector here:** with a semantic embedder, the BM25 share pulls keyword-stuffed decoys back up. The weights were tuned on the mock.
+- **Model choice:** candidate models are compared in [#81](https://github.com/jinwoo1125/ragsql/issues/81).
+- **Install and download size** (macOS arm64, Python 3.12):
+  - the core install is about 51 MB, and `ragsql[local]` makes it about 207 MB (ONNX Runtime, tokenizers, NumPy, no PyTorch);
+  - the model is downloaded once, about 1.2 GB;
+  - each query embedding takes about 6 ms on CPU.
+
 ### 2d. Answer Quality with a Local LLM (`run_answer_eval.py`)
 
 The retrieval tables above score which chunks come back. `run_answer_eval.py` scores the answer: it asks the same 28 questions as `run_hard_eval.py` through `ASK ... WITH CONTEXT (SELECT ...)`, with the same 227-chunk corpus, and checks whether the answer states the gold facts (rule-based, no LLM judge). Each question is answered under eight conditions on identical documents, so the effect of RAGSQL is a difference, not a guess. Every retrieval condition uses the same `category = ...` filter.

@@ -461,6 +461,28 @@ uv run python benchmarks/run_hard_eval.py --json-out hard_eval.json
 
 > **결과**: 리랭커는 Recall@1을 0.57~0.67에서 0.77로 올리며, 대부분 `hard_negative` 버킷(0.50~0.75 → 1.00)에서 나옵니다. 옵티마이저의 적응형 리랭킹은 리랭커 호출의 75%를 건너뛰고, 그 대가는 **ΔRecall@1 −0.036**(질의 1개: 키워드를 넣은 미끼 문서가 15% 격차 이상으로 1위가 되어, 고쳐 줄 리랭커가 생략됨), ΔRecall@3 0입니다. mock 프로바이더(어휘 feature hashing·겹침) 기준입니다. `paraphrase` 버킷은 의미 기반 임베더나 리랭커가 있어야 풀 수 있어 위 Overall 행에서 뺐고, `code_year`는 정확한 토큰 해싱이 `2025년`/`2026년`을 구분하므로 1.00으로 포화됩니다. 두 버킷은 실제 임베더·리랭커(`--provider ollama|openai`, `--reranker cohere|jina`) 평가용입니다.
 
+실제 임베딩 결과: `--provider local`(기본 `google/embeddinggemma-300m`, mock 리랭커)을 mock 임베딩과 비교했습니다. 28개 쿼리 전체이고, 마지막 열은 `paraphrase` 버킷만 따로 본 값입니다.
+
+```bash
+pip install "ragsql[local]"
+uv run python benchmarks/run_hard_eval.py --provider local
+```
+
+| 전략 | 임베딩 | R@1 | R@3 | MRR@5 | NDCG@5 | Paraphrase MRR@5 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Vector (`SIMILAR TO`) | mock | 0.45 | 0.71 | 0.64 | 0.65 | 0.12 |
+| Vector (`SIMILAR TO`) | **local** | **0.70** | **0.91** | **0.91** | **0.87** | **0.58** |
+| Hybrid (0.6/0.4) | mock | 0.49 | 0.73 | 0.67 | 0.66 | 0.08 |
+| Hybrid (0.6/0.4) | **local** | 0.60 | 0.86 | 0.82 | 0.79 | 0.42 |
+
+- **Ollama와 같은 점수:** Ollama `embeddinggemma`와 같은 점수(벡터 MRR@5 0.911)이고, 서버가 필요 없습니다.
+- **여기서는 하이브리드가 벡터보다 낮음:** 의미 임베딩에서는 BM25 비중이 키워드를 채워 넣은 미끼 문서를 다시 끌어올리기 때문입니다. 가중치는 mock 기준으로 맞춘 값입니다.
+- **모델 선택:** 후보 모델 비교는 [#81](https://github.com/jinwoo1125/ragsql/issues/81)에 있습니다.
+- **설치·다운로드 크기**(macOS arm64, Python 3.12):
+  - 기본 설치는 약 51 MB이고, `ragsql[local]`을 더하면 약 207 MB입니다(ONNX Runtime, tokenizers, NumPy, PyTorch 없음).
+  - 모델은 한 번만 내려받으며 약 1.2 GB입니다.
+  - 쿼리 임베딩은 CPU에서 한 번에 약 6 ms입니다.
+
 ### 2d. 로컬 LLM 답변 품질 (`run_answer_eval.py`)
 
 위 검색 표들은 어떤 청크가 돌아오는지를 잽니다. `run_answer_eval.py`는 답변 자체를 잽니다. `run_hard_eval.py`와 같은 질문 28개를 같은 227개 청크 코퍼스에서 `ASK ... WITH CONTEXT (SELECT ...)`로 묻고, 답변에 정답 사실(gold fact)이 들어 있는지 규칙으로 확인합니다(LLM 채점 없음). 질문마다 같은 문서로 여덟 가지 조건에서 답하게 하므로, RAGSQL의 효과는 추측이 아니라 조건 간 차이로 드러납니다. 검색 조건은 모두 같은 `category = ...` 필터를 씁니다.

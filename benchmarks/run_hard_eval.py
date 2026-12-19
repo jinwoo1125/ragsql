@@ -852,8 +852,8 @@ def print_report(result: dict[str, Any], *, provider: str, reranker: str) -> Non
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="RAGSQL hard-negative retrieval benchmark.")
-    parser.add_argument("--provider", choices=["mock", "ollama", "openai"], default="mock")
-    parser.add_argument("--embed-model", help="Embedding model (ollama/openai only).")
+    parser.add_argument("--provider", choices=["mock", "ollama", "openai", "local"], default="mock")
+    parser.add_argument("--embed-model", help="Embedding model (ollama/openai/local only).")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL (ollama/openai only).")
     parser.add_argument("--reranker", choices=["mock", *_RERANKER_DEFAULTS], default="mock")
     parser.add_argument("--rerank-model", help="Reranker model (cohere/jina only).")
