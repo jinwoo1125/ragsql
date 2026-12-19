@@ -953,6 +953,20 @@ class DuckDBBackend:
         ).fetchall()
         return [(str(d), str(s)) for d, s in rows]
 
+    def metadata_keys(self, collection: str, *, sample: int = 5000) -> list[str]:
+        """Metadata keys seen in (the first `sample` rows of) a collection, sorted.
+
+        Used for editor hints (`ragsql ui`, #84); [] for a missing collection.
+        """
+        if not self._collection_exists(collection):
+            return []
+        rows = self._conn.execute(
+            "SELECT DISTINCT unnest(json_keys(metadata)) AS k FROM "
+            f'(SELECT metadata FROM "{_table_name(collection)}" LIMIT ?) ORDER BY k',
+            [sample],
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
     def stored_embeddings(
         self, collection: str, contents: Sequence[str]
     ) -> dict[str, tuple[float, ...]]:

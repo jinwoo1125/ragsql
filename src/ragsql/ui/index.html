@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAGSQL UI</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e4e4e2;
+    --accent: #2f5fd0; --accent-soft: #e8eefc; --mark: #fff1a8; --good: #1f8a4c; --bad: #c0392b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151517; --panel: #1d1d20; --ink: #ececef; --muted: #9a9aa2; --line: #2e2e33;
+      --accent: #7aa2ff; --accent-soft: #23304d; --mark: #5c4b00; --good: #4cc488; --bad: #ff7b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 12px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; }
+  header .muted { font-size: 12px; }
+  .badge { font-size: 11px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); }
+  .badge.write { color: var(--bad); border-color: var(--bad); }
+  .layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 50px); }
+  aside { border-right: 1px solid var(--line); padding: 14px 16px; overflow-y: auto;
+          background: var(--panel); }
+  aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+             color: var(--muted); margin: 18px 0 6px; }
+  aside h2:first-child { margin-top: 0; }
+  aside button.link { display: block; width: 100%; text-align: left; background: none; border: 0;
+                      padding: 4px 6px; border-radius: 6px; color: var(--ink); cursor: pointer;
+                      font: inherit; }
+  aside button.link:hover { background: var(--accent-soft); }
+  .keys { font-family: var(--mono); font-size: 11px; color: var(--muted); padding-left: 6px; }
+  main { padding: 16px 20px; min-width: 0; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+  .tabs button { border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+                 padding: 5px 14px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  textarea { width: 100%; min-height: 110px; font: 13px/1.5 var(--mono); padding: 10px;
+             border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+             color: var(--ink); resize: vertical; }
+  .bar { display: flex; gap: 8px; align-items: center; margin: 8px 0 14px; flex-wrap: wrap; }
+  .bar button { border: 1px solid var(--accent); background: var(--accent); color: #fff;
+                padding: 6px 14px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .bar button.ghost { background: transparent; color: var(--accent); }
+  .muted { color: var(--muted); }
+  .error { color: var(--bad); white-space: pre-wrap; font-family: var(--mono); font-size: 13px; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel);
+          border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  td.num { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+  td.content { max-width: 560px; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  tr.open .clamp { -webkit-line-clamp: unset; }
+  .scroll { overflow-x: auto; }
+  tr.hit { cursor: pointer; }
+  tr.hit:hover td { background: var(--accent-soft); }
+  tr.detail td { background: var(--bg); font-size: 12px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px;
+        font-family: var(--mono); }
+  mark { background: var(--mark); color: inherit; border-radius: 2px; }
+  .pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin: 10px 0; }
+  .step { border: 1px solid var(--line); background: var(--panel); border-radius: 8px;
+          padding: 8px 10px; min-width: 150px; max-width: 280px; }
+  .step b { display: block; font-size: 13px; }
+  .step .d { font-size: 11px; color: var(--muted); word-break: break-word; }
+  .step .n { font-family: var(--mono); font-size: 11px; margin-top: 4px; }
+  .arrow { align-self: center; color: var(--muted); }
+  .chip { display: inline-block; font-size: 11px; padding: 1px 8px; margin: 2px 4px 2px 0;
+          border-radius: 10px; background: var(--accent-soft); }
+  pre { font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+        padding: 10px; margin: 6px 0; }
+  .up { color: var(--good); font-family: var(--mono); font-size: 12px; }
+  .down { color: var(--bad); font-family: var(--mono); font-size: 12px; }
+  .new { color: var(--accent); font-family: var(--mono); font-size: 12px; }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>RAGSQL</h1>
+  <span class="muted" id="version"></span>
+  <span class="badge" id="mode"></span>
+</header>
+<div class="layout">
+  <aside>
+    <h2>Collections</h2>
+    <div id="collections" class="muted">Loading…</div>
+    <h2>Examples</h2>
+    <div id="examples"></div>
+    <h2>History</h2>
+    <div id="history" class="muted"></div>
+  </aside>
+  <main>
+    <div class="tabs">
+      <button id="tab-query" class="on">Query</button>
+      <button id="tab-compare">Compare</button>
+    </div>
+    <section id="view-query">
+      <textarea id="sql" spellcheck="false" placeholder="SELECT source, content, SCORE() AS score FROM kb WHERE content HYBRID MATCH '...' LIMIT 10"></textarea>
+      <div class="bar">
+        <button id="run">Run</button>
+        <button id="explain" class="ghost">EXPLAIN ANALYZE</button>
+        <span class="muted">Ctrl/⌘ + Enter runs. Click a row for its score breakdown.</span>
+      </div>
+      <div id="out"></div>
+    </section>
+    <section id="view-compare" hidden>
+      <div class="grid2">
+        <textarea id="left" spellcheck="false"></textarea>
+        <textarea id="right" spellcheck="false"></textarea>
+      </div>
+      <div class="bar">
+        <button id="compare">Compare</button>
+        <span class="muted">Rank changes are shown on the right, relative to the left.</span>
+      </div>
+      <div class="grid2"><div id="out-left"></div><div id="out-right"></div></div>
+    </section>
+  </main>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const HISTORY_KEY = "ragsql-ui-history";
+
+async function api(path, body) {
+  const init = { headers: { "X-Ragsql-Ui": "1" } };
+  if (body !== undefined) {
+    init.method = "POST";
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+function highlight(text, terms) {
+  const frag = document.createDocumentFragment();
+  if (!terms || !terms.length) { frag.append(text); return frag; }
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp("(" + escaped.join("|") + ")", "gi");
+  let last = 0;
+  for (const m of String(text).matchAll(re)) {
+    frag.append(text.slice(last, m.index), el("mark", {}, m[0]));
+    last = m.index + m[0].length;
+  }
+  frag.append(text.slice(last));
+  return frag;
+}
+
+const fmt = (v, digits = 4) =>
+  v === null || v === undefined ? "–" : typeof v === "number" ? v.toFixed(digits) : String(v);
+
+function rowsTable(data, rankInfo) {
+  if (!data.rows.length) return el("p", { class: "muted" }, "(0 rows)");
+  const details = data.score_details || [];
+  const shown = data.columns.filter((c) => c !== "content");
+  const hasContent = data.columns.includes("content");
+  const head = el("tr", {}, el("th", {}, "#"), rankInfo ? el("th", {}, "Δ") : null,
+                  shown.map((c) => el("th", {}, c)), hasContent ? el("th", {}, "content") : null);
+  const body = [];
+  data.rows.forEach((row, i) => {
+    const d = details[i];
+    const cells = shown.map((c) => el("td", { class: typeof row[c] === "number" ? "num" : "" },
+                                       typeof row[c] === "number" ? fmt(row[c]) : row[c] ?? ""));
+    let delta = null;
+    if (rankInfo) {
+      const id = d ? d.chunk_id : row.chunk_id;
+      const r = rankInfo[id];
+      if (!r || r.left === null || r.left === undefined) delta = el("span", { class: "new" }, "new");
+      else if (r.left > i + 1) delta = el("span", { class: "up" }, "↑" + (r.left - i - 1));
+      else if (r.left < i + 1) delta = el("span", { class: "down" }, "↓" + (i + 1 - r.left));
+      else delta = el("span", { class: "muted" }, "=");
+    }
+    const tr = el("tr", { class: d ? "hit" : "" }, el("td", { class: "num" }, i + 1),
+                  rankInfo ? el("td", {}, delta) : null, cells,
+                  hasContent ? el("td", { class: "content" }, el("div", { class: "clamp" }, highlight(row.content ?? "", data.terms))) : null);
+    body.push(tr);
+    if (d) {
+      const span = shown.length + 1 + (hasContent ? 1 : 0) + (rankInfo ? 1 : 0);
+      const detail = el("tr", { class: "detail", hidden: "" }, el("td", { colspan: span },
+        el("div", { class: "kv" }, [
+          ["chunk_id", d.chunk_id],
+          ["vector score", fmt(d.vector_score)],
+          ["BM25 score", fmt(d.bm25_score)],
+          ["retrieval (fused) score", fmt(d.retrieval_score)],
+          ["rank before rerank → final", `${d.retrieval_rank ?? "–"} → ${d.final_rank}`],
+          ["final score", fmt(d.final_score)],
+        ].map(([k, v]) => [el("span", { class: "muted" }, k), el("span", {}, v)]))));
+      tr.addEventListener("click", () => { detail.hidden = !detail.hidden; tr.classList.toggle("open"); });
+      body.push(detail);
+    }
+  });
+  return el("div", { class: "scroll" }, el("table", {}, el("thead", {}, head), el("tbody", {}, body)));
+}
+
+function explainView(data) {
+  const steps = data.steps.map((s, i) => [
+    i ? el("span", { class: "arrow" }, "→") : null,
+    el("div", { class: "step" }, el("b", {}, s.name), el("div", { class: "d" }, s.detail),
+       (s.duration_ms !== null || s.output_count !== null)
+         ? el("div", { class: "n" },
+              (s.input_count !== null ? `${s.input_count} → ` : "") +
+              (s.output_count !== null ? `${s.output_count} rows` : "") +
+              (s.duration_ms !== null ? `  ${s.duration_ms.toFixed(2)} ms` : ""))
+         : null),
+  ]);
+  return el("div", {},
+    el("div", { class: "meta" },
+       `EXPLAIN${data.analyze ? " ANALYZE" : ""} · optimizer ${data.optimized ? "ON" : "OFF"}` +
+       (data.total_ms !== null ? ` · ${data.total_ms.toFixed(2)} ms` : "")),
+    el("div", {}, data.applied_rules.map((r) => el("span", { class: "chip" }, r))),
+    el("div", { class: "pipeline" }, steps),
+    data.backend_path ? el("div", { class: "meta" }, "Backend path: " + data.backend_path) : null,
+    data.backend_sql ? el("pre", {}, data.backend_sql) : null,
+    data.result ? render({ ...data.result, terms: data.terms }) : null);
+}
+
+function render(data, rankInfo) {
+  const status = [];
+  if (data.elapsed_ms !== undefined) status.push(`${data.elapsed_ms.toFixed(1)} ms`);
+  if (data.cache_hit) status.push("semantic cache hit");
+  if (data.rerank_skipped) status.push("adaptive rerank skipped");
+  const meta = status.length ? el("div", { class: "meta" }, status.join(" · ")) : null;
+  if (data.type === "rows") return el("div", {}, meta, rowsTable(data, rankInfo));
+  if (data.type === "explain") return el("div", {}, meta, explainView(data));
+  if (data.type === "answer") {
+    return el("div", {}, meta, el("pre", {}, data.answer),
+      data.citations.length ? rowsTable({ columns: ["chunk_id", "source", "score"],
+                                          rows: data.citations, terms: [] }) : null);
+  }
+  return el("div", {}, meta, el("pre", {}, data.text));
+}
+
+function show(target, node) { target.replaceChildren(node); }
+function showError(target, err) { show(target, el("div", { class: "error" }, err.message || String(err))); }
+
+function remember(sql) {
+  const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]").filter((s) => s !== sql);
+  list.unshift(sql);
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 30)));
+  renderHistory();
+}
+
+function renderHistory() {
+  const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+  $("history").replaceChildren(...(list.length ? list.map((sql) =>
+    el("button", { class: "link", title: sql, onclick: () => { $("sql").value = sql; showTab("query"); } },
+       sql.length > 60 ? sql.slice(0, 57) + "…" : sql)) : ["No queries yet."]));
+}
+
+async function runQuery(sql) {
+  if (!sql.trim()) return;
+  show($("out"), el("p", { class: "muted" }, "Running…"));
+  try { const data = await api("/api/run", { sql }); remember(sql); show($("out"), render(data)); }
+  catch (err) { showError($("out"), err); }
+}
+
+async function runCompare() {
+  const left = $("left").value, right = $("right").value;
+  show($("out-left"), el("p", { class: "muted" }, "Running…"));
+  $("out-right").replaceChildren();
+  try {
+    const data = await api("/api/compare", { left, right });
+    show($("out-left"), render(data.left));
+    show($("out-right"), render(data.right, data.ranks));
+  } catch (err) { showError($("out-left"), err); }
+}
+
+function showTab(name) {
+  $("view-query").hidden = name !== "query";
+  $("view-compare").hidden = name !== "compare";
+  $("tab-query").classList.toggle("on", name === "query");
+  $("tab-compare").classList.toggle("on", name === "compare");
+}
+
+function examples(collection, key, firstWord) {
+  const q = firstWord || "policy";
+  const where = key ? `${key} IS NOT NULL AND ` : "";
+  const hybrid = (opts) =>
+    `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\n` +
+    `WHERE content HYBRID MATCH '${q}' (${opts})\nLIMIT 10 RERANK TOP 5`;
+  return [
+    ["Hybrid + rerank", `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\nWHERE ${where}content HYBRID MATCH '${q}'\nLIMIT 10 RERANK TOP 5`],
+    ["Vector only", `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\nWHERE content SIMILAR TO '${q}' LIMIT 5`],
+    ["Keyword (BM25) only", `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\nWHERE content KEYWORD MATCH '${q}' LIMIT 5`],
+    ["EXPLAIN ANALYZE", `EXPLAIN ANALYZE SELECT chunk_id, source, SCORE() AS score FROM ${collection}\nWHERE ${where}content HYBRID MATCH '${q}' LIMIT 10 RERANK TOP 3`],
+    ["Compare: weighted vs RRF", [hybrid("vector_weight = 0.6, bm25_weight = 0.4"),
+                                  hybrid("vector_weight = 0.6, bm25_weight = 0.4, fusion = 'rrf', rrf_k = 60")]],
+    ["Compare: with vs without EXPAND WINDOW", [
+      `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\nWHERE content HYBRID MATCH '${q}' LIMIT 5`,
+      `SELECT chunk_id, source, SCORE() AS score, content FROM ${collection}\nWHERE content HYBRID MATCH '${q}' LIMIT 5 EXPAND WINDOW 1`]],
+  ];
+}
+
+async function init() {
+  renderHistory();
+  try {
+    const info = await api("/api/info");
+    $("version").textContent = "v" + info.version;
+    $("mode").textContent = info.allow_writes ? "writes allowed" : "read-only";
+    $("mode").classList.toggle("write", info.allow_writes);
+    const cols = info.collections;
+    $("collections").replaceChildren(...(cols.length ? cols.map((c) => el("div", {},
+      el("button", { class: "link", onclick: () => { $("sql").value += c.name; } },
+         `${c.name} `, el("span", { class: "muted" }, `(${c.chunks})`)),
+      c.metadata_keys.length ? el("div", { class: "keys" }, c.metadata_keys.join(", ")) : null))
+      : ["No collections. Start with --demo, or ingest with --allow-writes."]));
+    const first = cols[0];
+    const list = first ? examples(first.name, first.metadata_keys[0], first.name === "demo_handbook" ? "금요일 배포" : "") : [];
+    $("examples").replaceChildren(...list.map(([label, sql]) => el("button", { class: "link", onclick: () => {
+      if (Array.isArray(sql)) { $("left").value = sql[0]; $("right").value = sql[1]; showTab("compare"); }
+      else { $("sql").value = sql; showTab("query"); }
+    } }, label)));
+    if (first && !$("sql").value) { $("sql").value = list[0][1]; $("left").value = list[4][1][0]; $("right").value = list[4][1][1]; }
+  } catch (err) { showError($("collections"), err); }
+}
+
+$("run").addEventListener("click", () => runQuery($("sql").value));
+$("explain").addEventListener("click", () => {
+  const sql = $("sql").value.trim();
+  runQuery(/^explain/i.test(sql) ? sql : "EXPLAIN ANALYZE " + sql);
+});
+$("compare").addEventListener("click", runCompare);
+$("tab-query").addEventListener("click", () => showTab("query"));
+$("tab-compare").addEventListener("click", () => showTab("compare"));
+for (const id of ["sql", "left", "right"]) {
+  $(id).addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (id === "sql") runQuery($("sql").value); else runCompare();
+    }
+  });
+}
+init();
+</script>
+</body>
+</html>

@@ -358,6 +358,43 @@ def _serve_watched(engine: Engine, args: argparse.Namespace, build_server: Any, 
     return 0
 
 
+def _serve_ui(engine: Engine, args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """`ragsql ui`: serve the local web page until interrupted."""
+    from ragsql.ui import UIApp, make_server
+
+    if args.demo:
+        from ragsql.demo import CATEGORIES, COLLECTION, DOCS_DIR
+
+        root, engine.base_dir = engine.base_dir, DOCS_DIR
+        engine.execute(f"DROP COLLECTION {COLLECTION}")
+        for category in CATEGORIES:
+            engine.execute(
+                f"INGEST FROM '{category}/*.md' INTO {COLLECTION} "
+                f"WITH METADATA (category = '{category}')"
+            )
+        engine.base_dir = root
+    try:
+        server = make_server(UIApp(engine, allow_writes=args.allow_writes), args.port)
+    except OSError as exc:
+        err.write(f"Error: cannot listen on 127.0.0.1:{args.port} ({exc}); try --port\n")
+        return 1
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    mode = "writes allowed" if args.allow_writes else "read-only"
+    out.write(f"RAGSQL UI on {url} ({mode}); press Ctrl+C to stop.\n")
+    out.flush()
+    if not args.no_browser:
+        import webbrowser
+
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -372,9 +409,10 @@ def main(
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=["mcp", "demo"],
+        choices=["mcp", "demo", "ui"],
         help="'mcp' runs a local stdio MCP server for AI agents (requires the 'mcp' extra); "
-        "'demo' runs a short tour on a sample corpus (local embeddings if installed).",
+        "'demo' runs a short tour on a sample corpus (local embeddings if installed); "
+        "'ui' opens a local web page to run, compare and EXPLAIN queries.",
     )
     parser.add_argument(
         "--db",
@@ -424,6 +462,22 @@ def main(
         default=1.0,
         help="With --watch: seconds between folder scans (default: 1.0).",
     )
+    parser.add_argument(
+        "--port", type=int, default=8765, help="With 'ui': port on 127.0.0.1 (default 8765)."
+    )
+    parser.add_argument(
+        "--allow-writes",
+        action="store_true",
+        help="With 'ui': allow INGEST, DELETE, DROP and vector index changes (off by default).",
+    )
+    parser.add_argument(
+        "--no-browser", action="store_true", help="With 'ui': do not open a browser."
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="With 'ui': load the sample handbook from 'ragsql demo' into the database first.",
+    )
     parser.add_argument("--embed-model", help="Override the provider's embedding model.")
     parser.add_argument("--llm-model", help="Override the provider's LLM model.")
     script_source = parser.add_mutually_exclusive_group()
@@ -441,8 +495,12 @@ def main(
     args = parser.parse_args(argv)
     provider_given = args.provider is not None
     args.provider = args.provider or "mock"
-    if args.mode == "demo" and (args.command is not None or args.file is not None):
-        parser.error("demo takes no -c/--command or -f/--file")
+    if args.mode in ("demo", "ui") and (args.command is not None or args.file is not None):
+        parser.error(f"{args.mode} takes no -c/--command or -f/--file")
+    if args.mode != "ui" and (args.allow_writes or args.no_browser or args.demo):
+        parser.error("--allow-writes, --no-browser and --demo need the 'ui' mode")
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
     if args.watch is not None:
         if args.mode != "mcp":
             parser.error("--watch needs the 'mcp' mode: ragsql mcp --watch DIR")
@@ -465,7 +523,7 @@ def main(
         providers = _build_providers(
             args.provider, args.embed_model, args.llm_model, args.reranker, args.rerank_model
         )
-        if args.mode == "demo":
+        if args.mode == "demo" or (args.mode == "ui" and args.demo):
             from ragsql.demo import demo_providers
 
             # The demo picks local embeddings when installed, unless --provider says otherwise.
@@ -494,6 +552,8 @@ def main(
             except EXPECTED_ERRORS as exc:
                 err_stream.write(f"Error: {exc}\n")
                 return 1
+        if args.mode == "ui":
+            return _serve_ui(engine, args, out_stream, err_stream)
         if args.mode == "mcp":
             try:
                 from ragsql.mcp_server import build_server
