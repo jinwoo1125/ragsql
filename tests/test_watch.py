@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -123,11 +124,13 @@ def test_an_empty_folder_is_fine(tmp_path: Path) -> None:
 
 
 def test_names_with_glob_and_quote_characters(tmp_path: Path) -> None:
-    _touch(tmp_path / "it's [draft] *.md", "특수 문자 이름")
+    # Windows forbids '*' in file names; '[ ]' and "'" still exercise both kinds of escaping.
+    name = "it's [draft] v1.md" if sys.platform == "win32" else "it's [draft] *.md"
+    _touch(tmp_path / name, "특수 문자 이름")
     watcher, engine, _ = _watcher(tmp_path)
     watcher.tick()
-    assert _sources(engine) == ["it's [draft] *.md"]
-    (tmp_path / "it's [draft] *.md").unlink()
+    assert _sources(engine) == [name]
+    (tmp_path / name).unlink()
     _settle(watcher)
     assert _sources(engine) == []
 
