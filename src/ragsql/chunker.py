@@ -183,7 +183,12 @@ _NOT_NAMES = frozenset("if for while switch catch return else new sizeof do try 
 _LEADING = ("@", "#", "//", "/*", "*", "--")  # decorators and comments stay with what follows
 
 
+_MAX_DEFINITION_LINE = 400  # longer lines are never treated as definitions (bounds regex cost)
+
+
 def _definition_name(line: str, language: str | None) -> str | None:
+    if len(line) > _MAX_DEFINITION_LINE:
+        return None
     for pattern in _COMPILED_DEFINITIONS.get(language or "", ()):
         match = pattern.match(line)
         if match:
@@ -557,6 +562,13 @@ def load_documents(
     return report.doc_ids, report.chunks
 
 
+def _skip_reason(exc: Exception, path: Path) -> str:
+    """A skipped file's reason, without the local absolute path (only sources are shown)."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc).replace(str(path), path.name)
+
+
 def load_report(
     pattern: str,
     *,
@@ -597,7 +609,7 @@ def load_report(
             if not skip_unreadable:
                 raise
             first_error = first_error or exc
-            skipped.append((display_source, str(exc)))
+            skipped.append((display_source, _skip_reason(exc, path)))
             continue
         doc_ids.append(doc_id)
         for idx, (piece, meta) in enumerate(pieces):

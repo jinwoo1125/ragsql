@@ -152,6 +152,11 @@ def test_pdf_chunks_record_their_start_page(
 
 
 def test_mixed_folder_ingests_everything_readable(tmp_path: Path) -> None:
+    from test_formats import _minimal_pdf
+
+    (tmp_path / "folder").mkdir()
+    tmp_path = tmp_path / "folder"
+    (tmp_path / "manual.pdf").write_bytes(_minimal_pdf("Security badge required"))
     _docx(tmp_path / "policy.docx", [("1", "Leave"), (None, "Carry over up to five days.")])
     _pptx(tmp_path / "deck.pptx", {"slide1.xml": ["Quarterly badge audit"]}, ["slide1.xml"])
     (tmp_path / "notes.md").write_text("# Notes\nRemote work twice a week.", encoding="utf-8")
@@ -159,25 +164,26 @@ def test_mixed_folder_ingests_everything_readable(tmp_path: Path) -> None:
     (tmp_path / "blob.bin").write_bytes(b"\xff\xfe\x00binary")
     (tmp_path / "broken.docx").write_bytes(b"not a zip")
 
-    engine = Engine(base_dir=tmp_path)
-    result = engine.execute("INGEST FROM '*' INTO kb")
+    engine = Engine(base_dir=tmp_path.parent)
+    result = engine.execute("INGEST FROM './folder/**/*' INTO kb")
     assert isinstance(result, IngestResult)
-    assert result.files_loaded == 4
+    assert result.files_loaded == 5
     assert dict(result.files_skipped) == {
-        "blob.bin": "not UTF-8 text and not a supported format",
-        "broken.docx": "Cannot read DOCX 'broken.docx': File is not a zip file",
+        "folder/blob.bin": "not UTF-8 text and not a supported format",
+        "folder/broken.docx": "Cannot read DOCX 'broken.docx': File is not a zip file",
     }
     text = format_result(result)
-    assert "Skipped 2 unreadable file(s):\n  - blob.bin: " in text
+    assert "Skipped 2 unreadable file(s):\n  - folder/blob.bin: " in text
 
     rows = engine.execute("SELECT source, metadata FROM kb").rows
     meta = {r["source"]: r["metadata"] for r in rows}
-    assert meta["policy.docx"] == {"heading": "Leave"}
-    assert meta["deck.pptx"] == {"slide": 1}
-    assert meta["app.py"] == {"language": "python", "symbol": "expense_limit"}
-    assert meta["notes.md"] == {}
+    assert meta["folder/manual.pdf"] == {"page": 1}
+    assert meta["folder/policy.docx"] == {"heading": "Leave"}
+    assert meta["folder/deck.pptx"] == {"slide": 1}
+    assert meta["folder/app.py"] == {"language": "python", "symbol": "expense_limit"}
+    assert meta["folder/notes.md"] == {}
     hit = engine.execute("SELECT source FROM kb WHERE slide = 1 AND content KEYWORD MATCH 'badge'")
-    assert [r["source"] for r in hit.rows] == ["deck.pptx"]
+    assert [r["source"] for r in hit.rows] == ["folder/deck.pptx"]
     engine.close()
 
 
@@ -276,19 +282,17 @@ def test_all_matches_ignored_explains_the_opt_out(repo: Path) -> None:
     engine.close()
 
 
-def test_sync_prunes_documents_that_became_ignored(repo: Path) -> None:
+def test_sync_keeps_documents_that_became_ignored(repo: Path) -> None:
+    # Ignored files that still exist are not re-read, but SYNC does not delete them either.
     engine = Engine(base_dir=repo)
     engine.execute("INGEST FROM '**/*.md' INTO kb WITH (respect_gitignore = false)")
     preview = engine.execute("EXPLAIN INGEST FROM '**/*.md' INTO kb SYNC")
     assert isinstance(preview, ExplainResult)
-    prune = next(s for s in preview.steps if s.name == "Prune")
-    assert prune.output_count == 2
+    assert next(s for s in preview.steps if s.name == "Prune").output_count == 0
+    (repo / "docs/guide.md").unlink()  # really deleted: still pruned
     result = engine.execute("INGEST FROM '**/*.md' INTO kb SYNC")
-    assert result.documents_pruned == 2
-    assert _sources(engine) == ["README.md", "docs/guide.md"]
-    # The opt-out keeps them in a SYNC too.
-    engine.execute("INGEST FROM '**/*.md' INTO kb WITH (respect_gitignore = false) SYNC")
-    assert _sources(engine) == ["README.md", "docs/draft.md", "docs/guide.md", "secret/token.md"]
+    assert result.documents_pruned == 1
+    assert _sources(engine) == ["README.md", "docs/draft.md", "secret/token.md"]
     engine.close()
 
 
@@ -386,3 +390,25 @@ def test_code_chunk_inherits_symbol_it_continues() -> None:
     chunks = chunk_code(source, size=80, overlap=0, language="python")
     assert len(chunks) > 2
     assert set(code_symbols(chunks, "python")) == {"big"}
+
+
+def test_long_lines_never_reach_the_definition_patterns() -> None:
+    import time
+
+    from ragsql.chunker import _definition_name
+
+    line = "    public " + "a " * 100_000  # 200 KB, no parenthesis: worst case for the regexes
+    t0 = time.perf_counter()
+    for language in ("java", "csharp", "c", "cpp", "typescript"):
+        assert _definition_name(line, language) is None
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_skip_reason_hides_the_local_path(tmp_path: Path) -> None:
+    from ragsql.chunker import _skip_reason
+
+    path = tmp_path / "x.pdf"
+    assert _skip_reason(ValueError(f"bad file {path}"), path) == "bad file x.pdf"
+    assert _skip_reason(PermissionError(13, "Permission denied", str(path)), path) == (
+        "Permission denied"
+    )

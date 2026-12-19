@@ -24,8 +24,9 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
   (absolute paths, '..' and symlinks leading outside it are rejected).
   Formats: .md/.txt (and any UTF-8 text), .html, .jsonl (one record = "text"/"content" field),
   .pdf (needs the 'pdf' extra), .docx/.pptx/.xlsx, and source code (chunked by
-  definitions). Wildcard patterns skip .gitignore'd files; unreadable files are skipped and
-  reported. Loader metadata (page, heading, slide, sheet, language, symbol) is filterable.
+  definitions). Wildcard patterns skip .gitignore'd files (SYNC keeps already-stored
+  ones); unreadable files are skipped and reported. Loader metadata (page, heading,
+  slide, sheet, language, symbol) is filterable.
 - SELECT <columns | *> FROM <collection> [WHERE <filters> AND <search>] [ORDER BY <col> [DESC]]
   [LIMIT n] [RERANK TOP k] [EXPAND WINDOW w]
   Columns: chunk_id, doc_id, source, content, SCORE() [AS alias], or any metadata key.

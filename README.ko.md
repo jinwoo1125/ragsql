@@ -173,7 +173,7 @@ CREATE VECTOR INDEX ON kb;
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
-| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서(와일드카드 패턴이면 이제 제외되는 문서도)만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
+| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
 | 다시 적재 | `INGEST` 재실행(`SYNC` 유무 무관) | 텍스트가 바뀐 청크만 다시 임베딩하고, 바뀌지 않은 청크는 저장된 임베딩을 재사용합니다. 재사용 전에 그중 하나를 다시 임베딩해 값이 같은지 확인합니다. `--provider local`로 파일 77개(청크 1,967개)를 다시 적재하면, 바뀐 것이 없을 때 0.54초, 절반을 고쳤을 때 1.38초가 걸렸습니다. 전체를 다시 임베딩하면 34초입니다(`benchmarks/run_incremental.py`). |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -286,7 +286,7 @@ engine = Engine(reranker=MyReranker())
 
 DOCX·PPTX·XLSX는 XML을 담은 zip 파일이라 표준 라이브러리만으로 읽으며, extra가 필요 없습니다. 로더 메타데이터도 다른 키처럼 필터에 쓸 수 있고(`WHERE slide = 3`, `WHERE language = 'go'`), 같은 키를 `WITH METADATA`로 주면 그 값이 우선합니다.
 
-**제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있고, `INGEST ... SYNC`는 이제 제외되는 문서도 정리합니다.
+**제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있습니다. `INGEST ... SYNC`는 디스크에 남아 있지만 이제 제외되는 문서를 지우지 않습니다. 다시 읽지 않을 뿐이며 저장된 청크는 `DELETE`로 지울 때까지 남습니다.
 
 **읽을 수 없는 파일.** UTF-8이 아니거나, 손상된 PDF·Office 파일이거나, extra가 없거나, 크기 제한을 넘는 파일은 이유와 함께 건너뛰었다고 보고하고 나머지 파일은 적재합니다. 맞은 파일이 모두 실패하면 첫 오류로 문장이 실패합니다.
 

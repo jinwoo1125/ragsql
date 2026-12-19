@@ -14,7 +14,7 @@ from typing import Any, TypeAlias
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
-from ragsql.chunker import ignore_rules_for, is_in_root_document, load_report, matched_doc_ids
+from ragsql.chunker import is_in_root_document, load_report, matched_doc_ids
 from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
 from ragsql.planner import (
@@ -584,8 +584,10 @@ class Engine:
         return [vectors[t] for t in texts], reused, len(fresh)
 
     def _sync_targets(self, plan: IngestPlan, found: set[str]) -> list[tuple[str, str]]:
-        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone,
-        or are now ignored by `.gitignore` / the default ignore list (#83).
+        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone.
+
+        A file that still exists but is now ignored by `.gitignore` (#83) is not pruned: it
+        is no longer read, and its stored chunks stay.
 
         Only documents ingested from inside the root qualify: outside-root ones keep just a
         file name, which cannot be matched against a root-relative pattern reliably.
@@ -600,17 +602,13 @@ class Engine:
         pattern = relative_pattern(plan.source, root)
         if pattern is None:
             return []
-        rules = ignore_rules_for(plan.source, root, plan.respect_gitignore)
         return [
             (doc_id, source)
             for doc_id, source in list_documents(plan.collection)
             if doc_id not in found
             and source_matches(pattern, source)
             and is_in_root_document(doc_id, source)
-            and (
-                _confirmed_deleted(root, source)
-                or (rules is not None and rules.is_path_ignored(source))
-            )
+            and _confirmed_deleted(root, source)
         ]
 
     def _execute_select(

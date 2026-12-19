@@ -297,9 +297,7 @@ def test_cli_reports_pruned_documents() -> None:
     pruned = IngestResult(
         "kb", files_loaded=2, chunks_inserted=3, embed_model="m", documents_pruned=4
     )
-    assert format_result(pruned).endswith(
-        " Pruned 4 document(s) whose files were deleted or are now ignored."
-    )
+    assert format_result(pruned).endswith(" Pruned 4 document(s) whose files were deleted.")
 
 
 # --- review round 1 (Neon): patterns glob resolves differently, backends, rollback ----------
