@@ -9,7 +9,7 @@ import math
 import operator
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -53,6 +53,11 @@ _POSTINGS_DDL = (
 _FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
 # The shadow table (#12) copies every column a prefilter may read except `content` (#61).
 _SHADOW_COLUMNS = "chunk_id, doc_id, source, metadata"
+# Typed filter columns (#70): metadata key -> (shadow column, type class). A promoted key's
+# column holds the value only where the row's JSON type is of that class, else NULL.
+TypedKeys = Mapping[str, tuple[str, str]]
+# Rows read to choose which metadata keys get a typed column.
+_TYPED_KEYS_SAMPLE_ROWS = 2000
 # CREATE VECTOR INDEX (#12): an in-memory database holds one shadow table per indexed
 # collection, (chunk_id, doc_id, FLOAT[dim] embedding) with an HNSW index on it. It is never
 # written to the .duckdb file (DuckDB's HNSW persistence is experimental), so it is rebuilt
@@ -118,6 +123,14 @@ class CostConfig:
     on the main table (#72). Every row within FLOAT's error of the k-th score is rescored,
     so the rows, scores and tie order are those of the DOUBLE exact search. On 50k real
     embeddings it took 13-15 ms against 17-23 ms. False keeps the DOUBLE scan.
+
+    `hnsw_typed_filter_keys`: how many metadata keys the in-memory index table copies into
+    typed columns (#70), chosen when it is built: the keys found in most of a 2,000-row
+    sample, each typed as its most common JSON type (number, string or bool). Filters on
+    the index table compare those columns instead of parsing JSON, with the same results:
+    a row whose value is missing, null or of another type holds NULL and fails, as before.
+    On 50k rows a 1% filter went from 18.9 to 0.8 ms on the exact path, and filtered HNSW
+    and over-fetch got 53-67% faster. Each key costs about 8 bytes per row. 0 turns it off.
     """
 
     single_scan_max_rows: int = 500
@@ -127,6 +140,7 @@ class CostConfig:
     hnsw_overfetch_max_candidates: int = 2000
     hnsw_overfetch_fallback: str = "filtered"
     hnsw_float_exact_scan: bool = True
+    hnsw_typed_filter_keys: int = 16
 
     def __post_init__(self) -> None:
         if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
@@ -142,6 +156,9 @@ class CostConfig:
         got = self.hnsw_overfetch_max_candidates
         if type(got) is not int or got < 1:
             raise ValueError(f"hnsw_overfetch_max_candidates must be a positive int, got {got!r}")
+        if type(self.hnsw_typed_filter_keys) is not int or self.hnsw_typed_filter_keys < 0:
+            got = self.hnsw_typed_filter_keys
+            raise ValueError(f"hnsw_typed_filter_keys must be a non-negative int, got {got!r}")
         if type(self.hnsw_float_exact_scan) is not bool:
             got = self.hnsw_float_exact_scan
             raise ValueError(f"hnsw_float_exact_scan must be a bool, got {got!r}")
@@ -214,7 +231,42 @@ def _uses_hnsw(plan: SelectPlan) -> bool:
     return plan.filter_mode != "postfilter" and "content" not in _filter_columns(pred)
 
 
-def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[str, list[Any]]:
+def _typed_column_sql(key: str, kind: str) -> str:
+    """The shadow expression for a typed filter column (#70): the value where the key's JSON
+    type is of `kind`, else NULL, so a typed comparison has the JSON predicate's truth."""
+    path = _json_path(_validate_ident(key))
+    type_ok = f"json_type(metadata, '{path}') IN {_JSON_TYPES[kind]}"
+    if kind == "str":
+        value = f"json_extract_string(metadata, '{path}')"
+    else:
+        sql_type = "BOOLEAN" if kind == "bool" else "DOUBLE"
+        value = f"TRY_CAST(json_extract(metadata, '{path}') AS {sql_type})"
+    return f"CASE WHEN {type_ok} THEN {value} END"
+
+
+def _physical_filter_columns(pred: Predicate, typed: TypedKeys | None) -> set[str]:
+    """The table columns `_compile_predicate(pred, typed)` reads."""
+    if isinstance(pred, BoolExpr):
+        return set().union(*(_physical_filter_columns(op, typed) for op in pred.operands))
+    if isinstance(pred, NotExpr):
+        return _physical_filter_columns(pred.operand, typed)
+    if isinstance(pred, InPredicate):
+        return _physical_filter_columns(_in_as_or(pred), typed) if pred.values else set()
+    column = getattr(pred, "column", "")
+    if column in _BUILTIN_COLUMNS:
+        return {column}
+    if typed and column in typed:
+        kind = typed[column][1]
+        if isinstance(pred, LikePredicate) and kind == "str":
+            return {typed[column][0]}
+        if isinstance(pred, ComparisonPredicate) and _type_class(pred.value) == kind:
+            return {typed[column][0]}
+    return {"metadata"}
+
+
+def _ann_sql(
+    plan: SelectPlan, dim: int, *, with_filter: bool = True, typed: TypedKeys | None = None
+) -> tuple[str, list[Any]]:
     """Stage 1 of an HNSW search: the approximate top-N chunk_ids.
 
     Returns the SQL and the filter's params; the caller binds the query embedding and then
@@ -227,7 +279,11 @@ def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[s
     where_sql = ""
     params: list[Any] = []
     if with_filter and plan.metadata_filter is not None:
-        clause, params = _compile_predicate(plan.metadata_filter)
+        if typed and len(_physical_filter_columns(plan.metadata_filter, typed)) > 1:
+            # DuckDB's filtered HNSW scan only takes a filter on a single column. The JSON
+            # predicates all read `metadata`; typed ones on two keys read two columns.
+            typed = None
+        clause, params = _compile_predicate(plan.metadata_filter, typed)
         where_sql = f" WHERE CASE WHEN {clause} THEN TRUE ELSE FALSE END"
     sql = (
         f"SELECT chunk_id FROM {_vec_table(plan.collection)}{where_sql} "
@@ -246,7 +302,9 @@ def _float_scan_margin(dim: int) -> float:
     return 16 * dim * 2.0**-24
 
 
-def _float_exact_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
+def _float_exact_sql(
+    plan: SelectPlan, dim: int, *, typed: TypedKeys | None = None
+) -> tuple[str, list[Any]]:
     """Candidates for an exact filtered top k, found with FLOAT cosine on the shadow (#72).
 
     Every row whose FLOAT score is within the error margin of the k-th FLOAT score is kept
@@ -256,7 +314,7 @@ def _float_exact_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
     params, k, margin.
     """
     assert plan.metadata_filter is not None
-    clause, params = _compile_predicate(plan.metadata_filter)
+    clause, params = _compile_predicate(plan.metadata_filter, typed)
     sql = (
         "WITH c AS (SELECT chunk_id, _f, COALESCE(CASE WHEN isnan(_f) THEN NULL ELSE _f END, "
         f"-2.0) AS f FROM (SELECT chunk_id, array_cosine_similarity(e, CAST(? AS FLOAT[{dim}])) "
@@ -274,7 +332,9 @@ def _rescore_id_filter(n_ids: int) -> str:
     return "chunk_id IN (SELECT unnest(?::VARCHAR[]))"
 
 
-def _overfetch_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
+def _overfetch_sql(
+    plan: SelectPlan, dim: int, *, typed: TypedKeys | None = None
+) -> tuple[str, list[Any]]:
     """Stage 1 of an over-fetch search (#66): an unfiltered index search, then the filter.
 
     The inner statement is the unfiltered HNSW top-N (bound as the first embedding and limit);
@@ -283,7 +343,7 @@ def _overfetch_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
     """
     assert plan.metadata_filter is not None
     inner = _ann_sql(plan, dim, with_filter=False)[0]
-    clause, params = _compile_predicate(plan.metadata_filter)
+    clause, params = _compile_predicate(plan.metadata_filter, typed)
     sql = (
         f"SELECT chunk_id FROM {_vec_table(plan.collection)} "
         f"WHERE chunk_id IN ({inner}) AND ({clause}) "
@@ -636,8 +696,13 @@ def _json_path(col: str) -> str:
     return f"$.{col}"
 
 
-def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
+def _compile_predicate(pred: Predicate, typed: TypedKeys | None = None) -> tuple[str, list[Any]]:
     """Compile a metadata filter to SQL whose truth matches `_matches_predicate_in_memory`.
+
+    `typed` (shadow-table queries only, #70) maps promoted metadata keys to typed columns:
+    a comparison or LIKE whose value is of the column's type class reads the column
+    instead of the JSON. The column is NULL exactly where the JSON predicate's type check
+    fails, so the truth is the same. IS NULL and other type classes keep the JSON.
 
     Comparisons and IN may evaluate to NULL (absent key); under AND/OR in a WHERE that is
     the same as FALSE. NOT would turn NULL into NULL, not TRUE, so its operand is coalesced
@@ -663,6 +728,9 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
         path = _json_path(col)
         value_sql = f"json_extract_string(metadata, '{path}')"
         type_ok = f"json_type(metadata, '{path}') = 'VARCHAR'"
+        if typed and typed.get(col, ("", ""))[1] == "str":
+            value_sql = typed[col][0]
+            type_ok = f"{value_sql} IS NOT NULL"
         return (
             f"""COALESCE({type_ok} AND {neg}(({value_sql} COLLATE "binary") """
             f"""LIKE ? ESCAPE '\\'), FALSE)""",
@@ -670,7 +738,7 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
         )
 
     if isinstance(pred, NotExpr):
-        clause, params = _compile_predicate(pred.operand)
+        clause, params = _compile_predicate(pred.operand, typed)
         return f"(NOT COALESCE({clause}, FALSE))", params
 
     if isinstance(pred, ComparisonPredicate):
@@ -684,6 +752,13 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
             if kind != "str":
                 return "(1 = 0)", []
             return f'(("{col}" COLLATE "binary") {op} ?)', [param]
+        if typed and typed.get(col, ("", ""))[1] == kind:
+            column = typed[col][0]
+            value_sql = f'({column} COLLATE "binary")' if kind == "str" else column
+            type_ok = f"{column} IS NOT NULL"
+            if kind == "num":
+                type_ok += f" AND NOT isnan({column})"
+            return f"({type_ok} AND {value_sql} {op} ?)", [param]
         path = f"$.{col}"
         if kind == "str":  # binary: a NOCASE default collation must not change the result
             value_sql = f"""(json_extract_string(metadata, '{path}') COLLATE "binary")"""
@@ -700,7 +775,7 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
     if isinstance(pred, InPredicate):
         if not pred.values:
             return "(1 = 0)", []
-        return _compile_predicate(_in_as_or(pred))
+        return _compile_predicate(_in_as_or(pred), typed)
 
     if isinstance(pred, BoolExpr):
         if pred.op not in ("AND", "OR"):
@@ -708,7 +783,7 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
         parts: list[str] = []
         params: list[Any] = []
         for operand in pred.operands:
-            sql_part, sub_params = _compile_predicate(operand)
+            sql_part, sub_params = _compile_predicate(operand, typed)
             parts.append(sql_part)
             params.extend(sub_params)
         joined = f" {pred.op} ".join(parts)
@@ -892,6 +967,8 @@ class DuckDBBackend:
         self._vss_ok: bool | None = None
         self._vss_error = ""
         self._vec_built: set[str] = set()
+        # Collection -> its shadow table's typed filter columns (#70), set when it is built.
+        self._typed_keys: dict[str, dict[str, tuple[str, str]]] = {}
         # Collection -> {(filter SQL, params): selectivity} on the current sample (#66). A
         # collection is absent until its sample is drawn, and dropped on every write.
         self._selectivities: dict[str, dict[tuple[str, str], float]] = {}
@@ -1165,8 +1242,8 @@ class DuckDBBackend:
                     f"DELETE FROM {_vec_table(collection)} "
                     "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
                     f"INSERT INTO {_vec_table(collection)} "
-                    f"SELECT {_SHADOW_COLUMNS}, CAST(embedding AS FLOAT[{dim}]) "
-                    f'FROM "{tbl}" WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))',
+                    f"{self._shadow_select(collection, dim)} "
+                    "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
                 ],
                 [doc_ids],
             )
@@ -1306,6 +1383,56 @@ class DuckDBBackend:
             return None  # nothing ingested yet, or vss is gone: exact search
         return dim
 
+    def _choose_typed_keys(self, collection: str) -> dict[str, tuple[str, str]]:
+        """Metadata keys to copy into typed shadow columns (#70), with their type class.
+
+        The keys present in most rows of a fixed sample, at most `hnsw_typed_filter_keys`,
+        each typed as its most common JSON type class. Only names a filter can use qualify.
+        Which keys are chosen never changes a result, only which filters get faster.
+        """
+        limit = self.cost_config.hnsw_typed_filter_keys
+        if limit == 0:
+            return {}
+        sample = (
+            f'(SELECT metadata FROM "{_table_name(collection)}" '
+            f"USING SAMPLE reservoir({_TYPED_KEYS_SAMPLE_ROWS} ROWS) REPEATABLE (70))"
+        )
+        counts = self._conn.execute(
+            f"SELECT k, COUNT(*) AS n FROM (SELECT unnest(json_keys(metadata)) AS k FROM {sample}) "
+            "GROUP BY k ORDER BY n DESC, k"
+        ).fetchall()
+        keys = [str(k) for k, _ in counts if _IDENT_RE.match(str(k)) and k not in _BUILTIN_COLUMNS]
+        keys = keys[:limit]
+        if not keys:
+            return {}
+        cols = ", ".join(
+            f"COUNT(*) FILTER (WHERE json_type(metadata, '{_json_path(k)}') IN {_JSON_TYPES[kind]})"
+            for k in keys
+            for kind in ("num", "str", "bool")
+        )
+        row = self._conn.execute(f"SELECT {cols} FROM {sample}").fetchone() or ()
+        chosen: dict[str, tuple[str, str]] = {}
+        for i, key in enumerate(keys):
+            by_kind = dict(zip(("num", "str", "bool"), row[3 * i : 3 * i + 3], strict=True))
+            kind = max(by_kind, key=lambda c: by_kind[c])
+            if by_kind[kind]:
+                chosen[key] = (f"_m{len(chosen)}", kind)
+        return chosen
+
+    def _shadow_select(self, collection: str, dim: int) -> str:
+        """The SELECT that fills the shadow table from the collection table (no WHERE)."""
+        typed = "".join(
+            f", {_typed_column_sql(key, kind)} AS {column}"
+            for key, (column, kind) in self._typed_keys.get(collection, {}).items()
+        )
+        return (
+            f"SELECT {_SHADOW_COLUMNS}, CAST(embedding AS FLOAT[{dim}]) AS e{typed} "
+            f'FROM "{_table_name(collection)}"'
+        )
+
+    def _typed(self, collection: str) -> dict[str, tuple[str, str]]:
+        return self._typed_keys.get(collection, {})
+
     def _ensure_shadow(self, collection: str) -> bool:
         """Build the shadow table and its HNSW index unless they are already in sync."""
         if collection in self._vec_built:
@@ -1315,10 +1442,8 @@ class DuckDBBackend:
             return False
         shadow = _vec_table(collection)
         self._conn.execute(f"DROP TABLE IF EXISTS {shadow}")
-        self._conn.execute(
-            f"CREATE TABLE {shadow} AS SELECT {_SHADOW_COLUMNS}, "
-            f'CAST(embedding AS FLOAT[{dim}]) AS e FROM "{_table_name(collection)}"'
-        )
+        self._typed_keys[collection] = self._choose_typed_keys(collection)
+        self._conn.execute(f"CREATE TABLE {shadow} AS {self._shadow_select(collection, dim)}")
         self._conn.execute(
             f'CREATE INDEX "hnsw_{collection}" ON {shadow} USING HNSW (e) '
             "WITH (metric = 'cosine')"
@@ -1339,12 +1464,12 @@ class DuckDBBackend:
         known = self._selectivities.get(plan.collection)
         if known is None:
             self._conn.execute(
-                f"CREATE OR REPLACE TABLE {sample} AS SELECT {_SHADOW_COLUMNS} "
+                f"CREATE OR REPLACE TABLE {sample} AS SELECT * EXCLUDE (e) "
                 f"FROM {_vec_table(plan.collection)} "
                 f"USING SAMPLE reservoir({_SELECTIVITY_SAMPLE_ROWS} ROWS) REPEATABLE (66)"
             )
             known = self._selectivities[plan.collection] = {}
-        clause, params = _compile_predicate(plan.metadata_filter)
+        clause, params = _compile_predicate(plan.metadata_filter, self._typed(plan.collection))
         key = (clause, repr(params))
         if key not in known:
             if len(known) >= 256:  # many distinct filters between writes: start over
@@ -1381,6 +1506,7 @@ class DuckDBBackend:
 
     def _drop_shadow(self, collection: str) -> None:
         self._vec_built.discard(collection)
+        self._typed_keys.pop(collection, None)
         self._selectivities.pop(collection, None)
         self._cached_flags.pop(collection, None)
         if self._vss_ok:
@@ -1423,10 +1549,10 @@ class DuckDBBackend:
         if path == "exact":
             return self._float_exact(plan, dim, query_embedding)
         if path == "overfetch":
-            sql, filter_params = _overfetch_sql(plan, dim)
+            sql, filter_params = _overfetch_sql(plan, dim, typed=self._typed(plan.collection))
             params = [query_embedding, overfetch, *filter_params, query_embedding, k]
         else:
-            sql, filter_params = _ann_sql(plan, dim)
+            sql, filter_params = _ann_sql(plan, dim, typed=self._typed(plan.collection))
             params = [*filter_params, query_embedding, k]
         ids = [str(r[0]) for r in self._conn.execute(sql, params).fetchall()]
         if (
@@ -1438,7 +1564,7 @@ class DuckDBBackend:
             # sample overestimated them. Filtered HNSW does not depend on where they lie
             # (#68: far-cluster filters 20.3 -> 15.7 ms against an exact rerun).
             path = "filtered"
-            sql, filter_params = _ann_sql(plan, dim)
+            sql, filter_params = _ann_sql(plan, dim, typed=self._typed(plan.collection))
             ids = [
                 str(r[0])
                 for r in self._conn.execute(sql, [*filter_params, query_embedding, k]).fetchall()
@@ -1461,7 +1587,7 @@ class DuckDBBackend:
             return None
         k = plan.candidate_limit
         assert k is not None
-        sql, filter_params = _float_exact_sql(plan, dim)
+        sql, filter_params = _float_exact_sql(plan, dim, typed=self._typed(plan.collection))
         params = [query_embedding, *filter_params, k, _float_scan_margin(dim)]
         ids = [str(r[0]) for r in self._conn.execute(sql, params).fetchall()]
         return self._rescore(plan, ids, query_embedding)[:k] if ids else []
@@ -1488,11 +1614,11 @@ class DuckDBBackend:
     def explain_sql(self, plan: SelectPlan) -> str:
         route = self._hnsw_route(plan)
         if route is not None and route[1] == "overfetch":
-            return _overfetch_sql(plan, route[0])[0]
+            return _overfetch_sql(plan, route[0], typed=self._typed(plan.collection))[0]
         if route is not None and route[1] != "exact":
-            return _ann_sql(plan, route[0])[0]
+            return _ann_sql(plan, route[0], typed=self._typed(plan.collection))[0]
         if route is not None and self._float_exact_applies(plan, route):
-            return _float_exact_sql(plan, route[0])[0]
+            return _float_exact_sql(plan, route[0], typed=self._typed(plan.collection))[0]
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]

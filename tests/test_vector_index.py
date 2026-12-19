@@ -259,11 +259,13 @@ def test_filtered_search_uses_the_index_and_matches_exact_search(where: str, pat
     # DuckDB really answers it with the index: a shape it pushes into the table scan instead
     # would silently be a full scan under an "hnsw" label.
     q = _queries(1)[0]
+    typed = backend._typed("kb")  # the typed filter columns (#70) the backend really uses
+    assert set(typed) >= {"category", "year", "flag"}
     if path == "hnsw filtered":
-        sql, params = duckdb_backend._ann_sql(plan, DIM)
+        sql, params = duckdb_backend._ann_sql(plan, DIM, typed=typed)
         params = [*params, q, 10]
     else:
-        sql, params = duckdb_backend._overfetch_sql(plan, DIM)
+        sql, params = duckdb_backend._overfetch_sql(plan, DIM, typed=typed)
         params = [q, 100, *params, q, 10]
     explained = backend._conn.execute("EXPLAIN " + sql, params).fetchall()
     assert "Hnsw Index Scan" in "".join(str(r[1]) for r in explained), where
@@ -415,8 +417,10 @@ def _count_filtered_searches(
     calls: list[int] = []
     real = duckdb_backend._ann_sql
 
-    def spy(plan: SelectPlan, dim: int, with_filter: bool = True) -> tuple[str, list[object]]:
-        sql, params = real(plan, dim, with_filter=with_filter)
+    def spy(
+        plan: SelectPlan, dim: int, with_filter: bool = True, **kw: object
+    ) -> tuple[str, list[object]]:
+        sql, params = real(plan, dim, with_filter=with_filter, **kw)  # type: ignore[arg-type]
         if with_filter:
             calls.append(1)
             if limit is not None:
@@ -885,7 +889,9 @@ def test_the_float_scan_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> No
     fast, exact = _narrow_pair(hnsw_float_exact_scan=False)
     calls: list[int] = []
     real = duckdb_backend._float_exact_sql
-    monkeypatch.setattr(duckdb_backend, "_float_exact_sql", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(
+        duckdb_backend, "_float_exact_sql", lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    )
     plan = _similar(10, where="b = 0")
     assert str(fast.explain_path(plan)).startswith("exact (selectivity~0.0")
     assert fast.query(plan, list(_TIE_Q)) == exact.query(plan, list(_TIE_Q))
@@ -898,7 +904,9 @@ def test_a_short_index_search_reruns_with_the_float_scan(monkeypatch: pytest.Mon
     _count_filtered_searches(monkeypatch, limit=3)  # filtered HNSW comes up short too
     calls: list[int] = []
     real = duckdb_backend._float_exact_sql
-    monkeypatch.setattr(duckdb_backend, "_float_exact_sql", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(
+        duckdb_backend, "_float_exact_sql", lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    )
     assert backend.query(plan, q) == exact_backend.query(plan, q)
     assert calls == [1]
 
@@ -912,3 +920,193 @@ def test_float_scan_margin_scales_with_the_dimension() -> None:
 def test_cost_config_rejects_a_non_bool_float_scan_flag(bad: object) -> None:
     with pytest.raises(ValueError, match="hnsw_float_exact_scan"):
         CostConfig(hnsw_float_exact_scan=bad)  # type: ignore[arg-type]
+
+
+# --- typed filter columns (#70) ------------------------------------------------------------
+
+
+def _mixed_chunks(n: int = 900) -> list[ChunkRecord]:
+    """`v` is mostly a number but also a string, a bool, null, NaN or missing; `w` is mostly
+    a string; `t` mostly a bool; `odd key` cannot be filtered on."""
+    rng = random.Random(70)
+    out = []
+    for i, vec in enumerate(_vectors(n, seed=70)):
+        r = rng.random()
+        meta: dict[str, object] = {"odd key": i}
+        if r < 0.6:
+            meta["v"] = rng.choice([1, 2, 3, 2.5, -1, 10**18])
+        elif r < 0.7:
+            meta["v"] = rng.choice(["a", "b", "three", "A"])
+        elif r < 0.75:
+            meta["v"] = rng.random() < 0.5
+        elif r < 0.8:
+            meta["v"] = None
+        elif r < 0.82:
+            meta["v"] = float("nan")
+        if rng.random() < 0.8:
+            meta["w"] = rng.choice(["x", "y", "X", "xy"]) if rng.random() < 0.9 else 7
+        if rng.random() < 0.6:
+            meta["t"] = rng.random() < 0.5 if rng.random() < 0.9 else "true"
+        out.append(ChunkRecord(f"m{i:04d}", f"m{i:04d}", "m.md", f"mixed {i}", vec, meta))
+    return out
+
+
+MIXED_FILTERS = [
+    "v = 3",
+    "v > 2",
+    "v <= 2.5",
+    "v != 1",
+    "v = 'three'",
+    "v > 'a'",
+    "v = TRUE",
+    "v IN (1, 'a', TRUE)",
+    "v LIKE 'th%'",
+    "v NOT LIKE 'a%'",
+    "NOT v = 3",
+    "NOT v > 2",
+    "v IS NULL",
+    "v IS NOT NULL",
+    "(v > 2 OR w = 'x')",
+    "w = 'x' AND NOT t = TRUE",
+    "w != 'x'",
+    "w = 7",
+    "w LIKE 'x%'",
+    "t = FALSE",
+    "t = 'true'",
+    "NOT (v = 3 OR t = TRUE)",
+]
+
+
+def _truth(backend: DuckDBBackend, where: str, typed: bool) -> set[str]:
+    """The rows of the shadow table the compiled filter keeps."""
+    plan = _similar(10, where=where)
+    assert plan.metadata_filter is not None
+    clause, params = duckdb_backend._compile_predicate(
+        plan.metadata_filter, backend._typed("kb") if typed else None
+    )
+    rows = backend._conn.execute(
+        f"SELECT chunk_id FROM {duckdb_backend._vec_table('kb')} WHERE {clause}", params
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _mixed_backend(path: str = ":memory:", **config: object) -> DuckDBBackend:
+    backend = DuckDBBackend(path, cost_config=CostConfig(**config))  # type: ignore[arg-type]
+    backend.upsert_chunks("kb", _mixed_chunks())
+    backend.set_vector_index("kb", True)
+    assert backend._ensure_shadow("kb")
+    return backend
+
+
+@needs_vss
+def test_typed_columns_are_chosen_from_the_metadata() -> None:
+    backend = _mixed_backend()
+    typed = backend._typed("kb")
+    assert {k: kind for k, (_, kind) in typed.items()} == {"v": "num", "w": "str", "t": "bool"}
+    assert "odd key" not in typed  # not a name a filter can use
+    assert _mixed_backend(hnsw_typed_filter_keys=1)._typed("kb").keys() == {"v"}  # most present
+    assert _mixed_backend(hnsw_typed_filter_keys=0)._typed("kb") == {}
+
+
+@needs_vss
+@pytest.mark.parametrize("where", MIXED_FILTERS + FILTERS)
+def test_typed_filters_keep_the_json_semantics(where: str) -> None:
+    """Missing, null, NaN and wrong-type rows fail exactly as with the JSON predicate."""
+    backend = _mixed_backend()
+    if "category" in where or "year" in where or "flag" in where or "x IS" in where:
+        backend = DuckDBBackend()
+        backend.upsert_chunks("kb", _rich_chunks())
+        backend.set_vector_index("kb", True)
+        backend._ensure_shadow("kb")
+    assert _truth(backend, where, typed=True) == _truth(backend, where, typed=False)
+
+
+def _uses_hnsw_scan(backend: DuckDBBackend, sql: str, params: list[object]) -> bool:
+    explained = backend._conn.execute("EXPLAIN " + sql, params).fetchall()
+    return "Hnsw Index Scan" in "".join(str(r[1]) for r in explained)
+
+
+@needs_vss
+def test_typed_filters_are_used_and_keep_the_index_scan() -> None:
+    q = _queries(1)[0]
+    filtered = _mixed_backend(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=0)
+    typed = filtered._typed("kb")
+    # Filtered HNSW: one typed column keeps DuckDB's filtered index scan...
+    one = _similar(10, where="(v > 2 OR v = -1)")
+    sql, params = duckdb_backend._ann_sql(one, DIM, typed=typed)
+    assert "_m0" in sql and "json_type" not in sql
+    assert _uses_hnsw_scan(filtered, sql, [*params, q, 10])
+    # ...but the scan takes a filter on one column only, so two keys keep the JSON predicate
+    # (one `metadata` column).
+    two = _similar(10, where="v > 2 AND w = 'x'")
+    sql, params = duckdb_backend._ann_sql(two, DIM, typed=typed)
+    assert "_m" not in sql and "json_type" in sql
+    assert _uses_hnsw_scan(filtered, sql, [*params, q, 10])
+    # Over-fetch filters the index's candidates, so any number of typed columns is fine.
+    overfetch = _mixed_backend(hnsw_overfetch_min_selectivity=0)
+    sql, params = duckdb_backend._overfetch_sql(two, DIM, typed=overfetch._typed("kb"))
+    assert "_m0" in sql and "_m1" in sql and "json_type" not in sql
+    assert _uses_hnsw_scan(overfetch, sql, [q, 100, *params, q, 10])
+    assert overfetch.explain_sql(two) == sql
+    # A value of another type class than the column, or IS NULL, keeps the JSON predicate.
+    assert "json_type" in overfetch.explain_sql(_similar(10, where="v = 'three'"))
+    assert "json_type" in overfetch.explain_sql(_similar(10, where="v IS NULL"))
+
+
+@needs_vss
+@pytest.mark.parametrize("where", ["v = 3", "v > 2 AND w = 'x'", "v = 'three'", "t = FALSE"])
+def test_the_exact_path_with_typed_filters_matches_double_exact_search(where: str) -> None:
+    fast = _mixed_backend(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=2)
+    exact = DuckDBBackend()
+    exact.upsert_chunks("kb", _mixed_chunks())
+    plan = _similar(15, where=where)
+    assert str(fast.explain_path(plan)).startswith("exact float32 scan")
+    for q in _queries(5):
+        assert fast.query(plan, q) == exact.query(plan, q)
+
+
+@needs_vss
+def test_writes_keep_the_typed_columns_in_sync() -> None:
+    backend = _mixed_backend()
+    assert backend._typed("kb")["v"][1] == "num"
+    # New rows where `v` is a string, a number or missing; then a delete.
+    backend.upsert_chunks(
+        "kb",
+        [
+            ChunkRecord("n1", "n1", "n.md", "new 1", _vectors(1, seed=1)[0], {"v": "three"}),
+            ChunkRecord("n2", "n2", "n.md", "new 2", _vectors(1, seed=2)[0], {"v": 3}),
+            ChunkRecord("n3", "n3", "n.md", "new 3", _vectors(1, seed=3)[0], {}),
+        ],
+    )
+    for where in ("v = 3", "v = 'three'", "v IS NULL", "NOT v > 2"):
+        typed = _truth(backend, where, typed=True)
+        assert typed == _truth(backend, where, typed=False)
+    assert "n2" in _truth(backend, "v = 3", typed=True)
+    assert "n1" in _truth(backend, "v = 'three'", typed=True)
+    delete = build_plan(parse("DELETE FROM kb WHERE v = 3"))
+    assert isinstance(delete, DeletePlan)
+    backend.delete_chunks(delete)
+    assert _truth(backend, "v = 3", typed=True) == set()
+    assert _truth(backend, "v > 2", typed=True) == _truth(backend, "v > 2", typed=False)
+
+
+@needs_vss
+def test_typed_columns_are_rebuilt_for_a_reopened_file(tmp_path: Path) -> None:
+    db = str(tmp_path / "kb.duckdb")
+    _mixed_backend(db).close()
+    reopened = DuckDBBackend(db)  # no migration: the typed columns live only in memory
+    assert reopened._typed("kb") == {}
+    reopened._ensure_shadow("kb")
+    assert set(reopened._typed("kb")) == {"v", "w", "t"}
+    assert _truth(reopened, "v > 2", typed=True) == _truth(reopened, "v > 2", typed=False)
+    reopened.close()
+    plain = duckdb.connect(db)  # the file has no new tables or columns
+    columns = [r[0] for r in plain.execute("DESCRIBE col_kb").fetchall()]
+    assert not any(c.startswith("_m") for c in columns)
+    plain.close()
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, True, "16", None])
+def test_cost_config_rejects_a_bad_typed_key_count(bad: object) -> None:
+    with pytest.raises(ValueError, match="hnsw_typed_filter_keys"):
+        CostConfig(hnsw_typed_filter_keys=bad)  # type: ignore[arg-type]
