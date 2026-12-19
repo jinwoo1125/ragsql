@@ -49,6 +49,7 @@ class IngestResult:
     chunks_inserted: int
     embed_model: str
     documents_pruned: int = 0  # INGEST ... SYNC: documents whose files were deleted
+    chunks_reused: int = 0  # chunks whose stored embedding was reused, not re-embedded (#79)
 
 
 @dataclass(frozen=True)
@@ -381,12 +382,12 @@ class Engine:
             or getattr(self.embedder, "record_model", None)
         )
         embed_model = model or "default"
-        vectors = self.embedder.embed([c.content for c in text_chunks], model=model)
+        vectors, reused, embedded = self._embed_chunks(plan.collection, text_chunks, model)
         if trace is not None:
             trace.append(
                 ExplainStep(
                     name="EmbedChunks",
-                    detail=f"model={embed_model}",
+                    detail=f"model={embed_model}, embedded={embedded}, reused={reused}",
                     duration_ms=_elapsed_ms(t1),
                     input_count=len(text_chunks),
                     output_count=len(vectors),
@@ -436,7 +437,44 @@ class Engine:
             chunks_inserted=inserted,
             embed_model=embed_model,
             documents_pruned=len(pruned),
+            chunks_reused=reused,
         )
+
+    def _embed_chunks(
+        self, collection: str, chunks: Sequence[Any], model: str | None
+    ) -> tuple[list[tuple[float, ...]], int, int]:
+        """Embeddings for `chunks`, re-using stored ones for unchanged text (#79).
+
+        Returns (vectors in chunk order, chunks reused, texts embedded). Stored vectors are
+        only reused when `model` is the collection's model and the embedder still produces
+        them: one reused text is embedded again as a probe and must match its stored vector.
+        A changed embedder behind the same model name (or `default`) therefore re-embeds
+        everything, and the upsert's checks see only fresh vectors, as before.
+        """
+        texts = [c.content for c in chunks]
+        unique = list(dict.fromkeys(texts))
+        stored: dict[str, tuple[float, ...]] = {}
+        lookup = getattr(self.backend, "stored_embeddings", None)  # optional backend method
+        if (
+            lookup is not None
+            and unique
+            and model == self.backend.collection_embed_model(collection)
+        ):
+            stored = lookup(collection, unique)
+        missing = [t for t in unique if t not in stored]
+        probe = next((t for t in unique if t in stored), None)
+        batch = missing + ([probe] if probe is not None else [])
+        fresh = (
+            dict(zip(batch, self.embedder.embed(batch, model=model), strict=True)) if batch else {}
+        )
+        if probe is not None and not _same_vector(fresh[probe], stored[probe]):
+            rest = [t for t in unique if t not in fresh]
+            if rest:
+                fresh.update(zip(rest, self.embedder.embed(rest, model=model), strict=True))
+            stored = {}
+        vectors = {**stored, **fresh}
+        reused = sum(1 for t in texts if t in stored and t not in missing)
+        return [vectors[t] for t in texts], reused, len(fresh)
 
     def _sync_targets(self, plan: IngestPlan, found: set[str]) -> list[tuple[str, str]]:
         """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone.
@@ -829,6 +867,18 @@ class Engine:
 
 
 # --- Helpers ---
+
+
+def _same_vector(a: Sequence[float], b: Sequence[float], tol: float = 1e-4) -> bool:
+    """True when two embeddings agree: same dimension, cosine within `tol` of 1."""
+    if len(a) != len(b):
+        return False
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return na == nb
+    return dot / (na * nb) >= 1.0 - tol
 
 
 def _elapsed_ms(start: float) -> float:

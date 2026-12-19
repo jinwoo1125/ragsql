@@ -141,8 +141,9 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 ### SQL at a Glance
 
 ```sql
--- Load files. Re-ingesting a file replaces its chunks; SYNC also removes the
--- chunks of files under this pattern that were deleted from disk.
+-- Load files. Re-ingesting a file replaces its chunks, but only changed chunks are
+-- embedded again; SYNC also removes the chunks of files under this pattern that
+-- were deleted from disk.
 INGEST FROM 'examples/sample_docs/*.md' INTO kb
   CHUNK BY (size = 300, overlap = 40)
   WITH METADATA (category = 'policy', year = 2026)
@@ -174,6 +175,7 @@ CREATE VECTOR INDEX ON kb;
 | Delete chunks | `DELETE FROM <collection> [WHERE <filters>]` | Without `WHERE`, every chunk is deleted but the collection stays. Chunks and their BM25 index go in one transaction. |
 | Vector index | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | Opt-in HNSW index (DuckDB `vss`) for `SIMILAR TO`, with or without metadata filters, when it has a candidate limit (`LIMIT`, or the 20 candidates the optimizer gives `RERANK` without `LIMIT`). Approximate: the returned rows keep exact scores and order, but a few of the exact top rows can be missed. Other searches stay exact. The setting is saved in the file, but the index lives in memory and is rebuilt on first use after a reopen. See [Vector index](#vector-index-create-vector-index). |
 | Prune deleted files | `INGEST ... SYNC` | Only documents under the same pattern whose files are gone. If the pattern now matches no file, it is still an error, so a typo or an unmounted disk cannot empty a collection. `EXPLAIN INGEST ... SYNC` previews what would be removed. |
+| Re-ingest | `INGEST` again (with or without `SYNC`) | Only chunks whose text changed are embedded again; unchanged ones reuse their stored embedding, checked first by re-embedding one of them. With `--provider local`, re-ingesting 77 files (1,967 chunks) took 0.54 s with nothing changed and 1.38 s with half the files edited, against 34 s for a full re-embed (`benchmarks/run_incremental.py`). |
 | Other | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
 The full grammar and semantics are in [`docs/spec.md`](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md) (Korean).
