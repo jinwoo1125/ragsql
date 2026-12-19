@@ -341,8 +341,8 @@ def test_the_filter_selectivity_picks_the_path() -> None:
         "bucket < 50": "hnsw over-fetch (approximate, selectivity~0.500, candidates=40, rows=600)",
         "bucket < 5": "hnsw over-fetch (approximate, selectivity~0.050, candidates=400, rows=600)",
         "bucket < 3": "hnsw filtered (approximate, selectivity~0.030, rows=600)",
-        "bucket < 1": "exact (selectivity~0.010 < 0.02), top-k pushdown (rows=600 > 500)",
-        "bucket < 0": "exact (selectivity~0.000 < 0.02), top-k pushdown (rows=600 > 500)",
+        "bucket < 1": "exact float32 scan + double rescore (selectivity~0.010 < 0.02, rows=600)",
+        "bucket < 0": "exact float32 scan + double rescore (selectivity~0.000 < 0.02, rows=600)",
     }
     for where, expected in cases.items():
         plan = _similar(10, where=where)
@@ -369,7 +369,9 @@ def test_writes_redraw_the_selectivity_sample() -> None:
     backend = _bucket_backend()
     backend.set_vector_index("kb", True)
     plan = _similar(10, where="bucket < 1")
-    assert str(backend.explain_path(plan)).startswith("exact (selectivity~0.010")
+    assert str(backend.explain_path(plan)).startswith(
+        "exact float32 scan + double rescore (selectivity~0.010"
+    )
     backend.upsert_chunks(
         "kb",
         [
@@ -383,7 +385,9 @@ def test_writes_redraw_the_selectivity_sample() -> None:
     delete = build_plan(parse("DELETE FROM kb WHERE bucket = 0"))
     assert isinstance(delete, DeletePlan)
     backend.delete_chunks(delete)
-    assert str(backend.explain_path(plan)).startswith("exact (selectivity~0.000")
+    assert str(backend.explain_path(plan)).startswith(
+        "exact float32 scan + double rescore (selectivity~0.000"
+    )
 
 
 def _far_filter_case(
@@ -763,3 +767,148 @@ def test_tied_scores_keep_insertion_order_after_the_rescore() -> None:
     assert len(ids) == 60 and all(i.startswith("t") for i in ids)
     assert ids == sorted(ids)  # insertion (rowid) order among equal scores
     assert len({h.score for h in hits}) == 1
+
+
+# --- FLOAT exact scan (#72) ----------------------------------------------------------------
+
+
+def _narrow_chunks(n: int = 2000, seed: int = 11) -> list[ChunkRecord]:
+    """Random vectors; bucket 0 (1% of rows) gets a hard mix next to the query `_TIE_Q`:
+    a 30-row tie group, near-ties FLOAT cannot tell apart, zero vectors, and rows that
+    score below zero (so the zero vectors' score 0 can make the top k)."""
+    rng = random.Random(seed)
+    chunks = []
+    for i in range(n):
+        vec = tuple(rng.gauss(0, 1) for _ in range(DIM))
+        chunks.append(
+            ChunkRecord(f"r{i:05d}", f"r{i:05d}", "r.md", f"row {i}", vec, {"b": i % 100})
+        )
+    special = [_TIE_Q] * 30  # exact duplicates of the query: one tie group of 30
+    for j in range(12):  # near-ties: 1e-12 apart, identical once cast to FLOAT
+        special.append(tuple(x + (j + 1) * 1e-12 * (d == 0) for d, x in enumerate(_TIE_Q)))
+    special += [tuple(0.0 for _ in range(DIM))] * 3  # zero vectors: score NaN -> 0
+    special += [tuple(-x for x in _TIE_Q)] * 5  # opposite: score -1
+    for j, vec in enumerate(special):
+        chunks.append(ChunkRecord(f"s{j:03d}", f"s{j:03d}", "s.md", f"special {j}", vec, {"b": 0}))
+    # Inversions: 1e-6 jitter around the query, where FLOAT ranks the rows differently from
+    # DOUBLE and exact-top-k rows score up to ~2e-7 below the k-th FLOAT score.
+    for j in range(150):
+        vec = tuple(x + 1e-6 * rng.gauss(0, 1) for x in _TIE_Q)
+        chunks.append(ChunkRecord(f"p{j:03d}", f"p{j:03d}", "p.md", f"jitter {j}", vec, {"b": 0}))
+    rng.shuffle(chunks)  # ties must come back in insertion (rowid) order, not id order
+    return chunks
+
+
+_TIE_Q = tuple(float(d % 4) - 1.5 for d in range(DIM))
+
+
+def _narrow_pair(path: str = ":memory:", **config: object) -> tuple[DuckDBBackend, DuckDBBackend]:
+    """(indexed backend with the FLOAT scan, DOUBLE exact backend) over the same rows."""
+    chunks = _narrow_chunks()
+    # Route every filter here to the exact path, whatever its selectivity.
+    config = {"hnsw_overfetch_min_selectivity": 2, "hnsw_filtered_min_selectivity": 2, **config}
+    fast = DuckDBBackend(path, cost_config=CostConfig(**config))  # type: ignore[arg-type]
+    fast.upsert_chunks("kb", chunks)
+    fast.set_vector_index("kb", True)
+    exact = DuckDBBackend()
+    exact.upsert_chunks("kb", chunks)
+    return fast, exact
+
+
+@needs_vss
+@pytest.mark.parametrize("k", [1, 10, 29, 30, 31, 45, 60])
+@pytest.mark.parametrize(
+    "where",
+    [
+        "b = 0",
+        "b = 0 AND source = 's.md'",
+        "b = 0 AND source = 'r.md'",
+        "source = 'p.md'",
+        "b IN (0, 1)",
+    ],
+)
+def test_float_scan_matches_double_exact_search(k: int, where: str) -> None:
+    fast, exact = _narrow_pair()
+    plan = _similar(k, where=where)
+    assert str(fast.explain_path(plan)).startswith("exact float32 scan + double rescore")
+    for q in [list(_TIE_Q), [-x for x in _TIE_Q], *_queries(5)]:
+        hits = fast.query(plan, q)
+        assert len(hits) == min(k, len(exact.query(_similar(1000, where=where), q)))
+        assert hits == exact.query(plan, q)  # same rows, scores, order and content
+
+
+@needs_vss
+def test_float_scan_returns_every_match_when_fewer_than_k() -> None:
+    fast, exact = _narrow_pair()
+    plan = _similar(80, where="b = 0 AND source = 's.md'")  # 50 rows match
+    hits = fast.query(plan, list(_TIE_Q))
+    assert len(hits) == 50 and hits == exact.query(plan, list(_TIE_Q))
+    none = _similar(10, where="b = 0 AND source = 'nowhere'")
+    assert fast.query(none, list(_TIE_Q)) == [] == exact.query(none, list(_TIE_Q))
+
+
+@needs_vss
+def test_float_scan_keeps_ties_in_rowid_order_and_zero_vectors_at_score_0() -> None:
+    fast, _ = _narrow_pair()
+    q = [-x for x in _TIE_Q]  # the 5 opposite rows score 1; everything else in s.md <= 0
+    hits = fast.query(_similar(12, where="b = 0 AND source = 's.md'"), q)
+    assert [h.score for h in hits[:5]] == [pytest.approx(1.0)] * 5
+    zero = [h for h in hits if h.content.startswith("special") and h.score == 0.0]
+    assert len(zero) == 3  # NaN scores count as 0, as on the exact path
+    ties = fast.query(_similar(30, where="b = 0 AND source = 's.md'"), list(_TIE_Q))
+    tied = [h for h in ties if h.score == ties[0].score]
+    rowids = dict(
+        fast._conn.execute(
+            'SELECT chunk_id, rowid FROM "col_kb" WHERE source = ?', ["s.md"]
+        ).fetchall()
+    )
+    assert [rowids[h.chunk_id] for h in tied] == sorted(rowids[h.chunk_id] for h in tied)
+
+
+@needs_vss
+def test_float_scan_on_a_reopened_file(tmp_path: Path) -> None:
+    db = str(tmp_path / "kb.duckdb")
+    fast, exact = _narrow_pair(db)
+    fast.close()
+    # Written before this run and opened without migration.
+    reopened = DuckDBBackend(
+        db,
+        cost_config=CostConfig(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=2),
+    )
+    plan = _similar(30, where="b = 0")
+    assert str(reopened.explain_path(plan)).startswith("exact float32 scan")
+    assert reopened.query(plan, list(_TIE_Q)) == exact.query(plan, list(_TIE_Q))
+
+
+@needs_vss
+def test_the_float_scan_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    fast, exact = _narrow_pair(hnsw_float_exact_scan=False)
+    calls: list[int] = []
+    real = duckdb_backend._float_exact_sql
+    monkeypatch.setattr(duckdb_backend, "_float_exact_sql", lambda *a: calls.append(1) or real(*a))
+    plan = _similar(10, where="b = 0")
+    assert str(fast.explain_path(plan)).startswith("exact (selectivity~0.0")
+    assert fast.query(plan, list(_TIE_Q)) == exact.query(plan, list(_TIE_Q))
+    assert calls == []
+
+
+@needs_vss
+def test_a_short_index_search_reruns_with_the_float_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend, exact_backend, plan, q, _ = _far_filter_case()
+    _count_filtered_searches(monkeypatch, limit=3)  # filtered HNSW comes up short too
+    calls: list[int] = []
+    real = duckdb_backend._float_exact_sql
+    monkeypatch.setattr(duckdb_backend, "_float_exact_sql", lambda *a: calls.append(1) or real(*a))
+    assert backend.query(plan, q) == exact_backend.query(plan, q)
+    assert calls == [1]
+
+
+def test_float_scan_margin_scales_with_the_dimension() -> None:
+    assert duckdb_backend._float_scan_margin(768) == pytest.approx(7.32e-4, rel=1e-2)
+    assert duckdb_backend._float_scan_margin(1536) == 2 * duckdb_backend._float_scan_margin(768)
+
+
+@pytest.mark.parametrize("bad", [1, 0, "yes", None])
+def test_cost_config_rejects_a_non_bool_float_scan_flag(bad: object) -> None:
+    with pytest.raises(ValueError, match="hnsw_float_exact_scan"):
+        CostConfig(hnsw_float_exact_scan=bad)  # type: ignore[arg-type]
