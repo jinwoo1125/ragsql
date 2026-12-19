@@ -64,6 +64,13 @@ _SELECTIVITY_SAMPLE_ROWS = 2000
 # Over-fetch asks the unfiltered index for this many times the candidates the estimated
 # selectivity predicts it needs (#66).
 _OVERFETCH_FACTOR = 2
+# The HNSW rescore looks its candidates up by chunk_id (#98). DuckDB pushes the ids of
+# `chunk_id IN (SELECT unnest(?))` into the table scan only up to `dynamic_or_filter_threshold`
+# (50) ids; above that it reads every row's embedding before the join discards them (50k x
+# 768: about 6 ms in memory, 24 ms from a file, against under 1 ms). `list_contains` keeps
+# the ids filtering the scan at any count, but costs a little per id: past this many ids
+# (measured crossover 1,500-3,000) reading every row is cheaper again.
+_RESCORE_LIST_LOOKUP_MAX = 1000
 
 
 @dataclass(frozen=True)
@@ -205,6 +212,13 @@ def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[s
         f"ORDER BY array_cosine_distance(e, CAST(? AS FLOAT[{dim}])) LIMIT ?"
     )
     return sql, params
+
+
+def _rescore_id_filter(n_ids: int) -> str:
+    """The WHERE clause that finds `n_ids` rescore candidates by chunk_id (one list param)."""
+    if n_ids <= _RESCORE_LIST_LOOKUP_MAX:
+        return "list_contains(?::VARCHAR[], chunk_id)"
+    return "chunk_id IN (SELECT unnest(?::VARCHAR[]))"
 
 
 def _overfetch_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
@@ -1371,7 +1385,7 @@ class DuckDBBackend:
             "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
             "FROM (SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
             f"list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec FROM {table} "
-            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) ORDER BY vec_score DESC, _rid ASC",
+            f"WHERE {_rescore_id_filter(len(ids))}) ORDER BY vec_score DESC, _rid ASC",
             [query_embedding, ids],
         ).fetchall()
         return [self._row_to_hit(r, score=float(r[5])) for r in scored]

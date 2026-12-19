@@ -633,3 +633,69 @@ def test_a_backend_without_vector_indexes_is_a_plan_error() -> None:
     engine = Engine(backend=NoIndex(), embedder=EMB)  # type: ignore[arg-type]
     with pytest.raises(PlanError, match="does not support vector indexes"):
         engine.execute("CREATE VECTOR INDEX ON kb")
+
+
+# --- rescore lookup (#98) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_ids", "form"),
+    [
+        (1, "list_contains"),
+        (50, "list_contains"),
+        (51, "list_contains"),
+        (duckdb_backend._RESCORE_LIST_LOOKUP_MAX, "list_contains"),
+        (duckdb_backend._RESCORE_LIST_LOOKUP_MAX + 1, "unnest"),
+    ],
+)
+def test_the_rescore_lookup_depends_on_the_id_count(n_ids: int, form: str) -> None:
+    assert form in duckdb_backend._rescore_id_filter(n_ids)
+
+
+@needs_vss
+@pytest.mark.parametrize("storage", ["memory", "file"])
+@pytest.mark.parametrize(
+    "where",
+    ["", "category = 'hr'"],  # plain HNSW and, with a 50% filter, over-fetch
+)
+def test_both_rescore_lookups_return_identical_results(
+    storage: str, where: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same rows, scores and tie order on either side of 50 ids and of the cutoff."""
+    path = str(tmp_path / "kb.duckdb") if storage == "file" else ":memory:"
+    backend = _backend(path, n=600)
+    if storage == "file":  # an existing file, written before the change, reopened
+        backend.close()
+        backend = DuckDBBackend(path)
+    backend.set_vector_index("kb", True)
+    for k in (10, 50, 51, 120):
+        plan = _similar(k, where=where)
+        assert backend.explain_path(plan) is not None
+        for q in _queries(3):
+            monkeypatch.setattr(duckdb_backend, "_RESCORE_LIST_LOOKUP_MAX", 1000)
+            by_list = backend.query(plan, q)
+            monkeypatch.setattr(duckdb_backend, "_RESCORE_LIST_LOOKUP_MAX", 0)
+            by_unnest = backend.query(plan, q)
+            assert len(by_list) == k
+            assert [(h.chunk_id, h.score, h.content) for h in by_list] == [
+                (h.chunk_id, h.score, h.content) for h in by_unnest
+            ]
+
+
+@needs_vss
+def test_tied_scores_keep_insertion_order_after_the_rescore() -> None:
+    """Duplicate vectors tie exactly: whichever of them HNSW returns (that part is
+    approximate), the rescore orders them by rowid, as exact search does."""
+    vec = tuple(float(i % 3) for i in range(DIM))
+    chunks = [ChunkRecord(f"t{i:03d}", f"t{i:03d}", "t.md", f"tie {i}", vec) for i in range(80)]
+    backend = DuckDBBackend()
+    backend.upsert_chunks("kb", _chunks(200) + chunks)
+    assert [h.chunk_id for h in backend.query(_similar(60), list(vec))] == [
+        f"t{i:03d}" for i in range(60)
+    ]
+    backend.set_vector_index("kb", True)
+    hits = backend.query(_similar(60), list(vec))
+    ids = [h.chunk_id for h in hits]
+    assert len(ids) == 60 and all(i.startswith("t") for i in ids)
+    assert ids == sorted(ids)  # insertion (rowid) order among equal scores
+    assert len({h.score for h in hits}) == 1
