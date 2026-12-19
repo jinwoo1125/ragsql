@@ -294,11 +294,30 @@ uv run ragsql --allow-outside-root
 
 ---
 
-## MCP Server (Claude Code, Antigravity, Claude Desktop)
+## MCP Server (Claude Code, Cursor, Claude Desktop, Antigravity)
 
-RAGSQL ships with a local **stdio MCP server** (`ragsql mcp`) that exposes a single `execute(sql)` tool with embedded syntax documentation so AI agents can ingest, query, and profile RAG collections out of the box (no open network ports).
+RAGSQL ships with a local **stdio MCP server** (`ragsql mcp`, no open network ports) with three tools:
+
+- `search(query, k=5, mode="hybrid"|"vector"|"keyword", filters={...}, window=0, collection=...)`: the best chunks as JSON (`chunk_id`, `source`, `score`, `content`). `filters` are metadata equalities; `window` adds neighbouring chunks of the same file.
+- `list_collections()`: collections and chunk counts as JSON.
+- `execute(sql)`: any RAGSQL statement, with the syntax in its description, for everything else (`INGEST`, `EXPLAIN ANALYZE`, `ASK`, `DELETE`, ...).
 
 It needs the optional `mcp` extra (see [Installation](#installation)). `INGEST` paths resolve against the server's working directory (add `--allow-outside-root` to read other folders).
+
+### Index a folder and keep it in sync (`--watch`)
+
+One command indexes a folder (a code base, an Obsidian vault, a notes directory) and keeps it searchable while you edit:
+
+```bash
+uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --provider local
+```
+
+- **On start** every indexable file under the folder is ingested into the collection `files` (`--collection` to rename). Files deleted while the server was stopped are removed. With `--db`, a restart re-embeds only changed chunks (#79), so it is quick.
+- **While running** the folder is scanned every second (`--poll-interval`). New and edited files are re-ingested once they stop changing, and deleted or renamed ones are updated, so an edit is searchable within about two seconds. The first sync runs in the background, so the tools answer from the start.
+- **What is indexed:** text and code (`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `.pdf` with the `pdf` extra, and common source files). `.gitignore` files are respected, and a default list is skipped: `.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, `.obsidian`, lock files and `.duckdb` files.
+- **Errors:** a file that cannot be read is reported once on stderr and skipped until it changes; the watcher keeps going.
+- **The embedder** is chosen with `--provider` as usual. `local` gives semantic search with no server; the default `mock` only matches words, and the server says so on start.
+- With `--watch`, `INGEST` paths in `execute` resolve against the watched folder, and `search` defaults to its collection.
 
 ### Claude Code
 
@@ -306,6 +325,33 @@ Run this in your project folder; Claude Code starts the server there:
 
 ```bash
 claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckdb
+```
+
+Or let it index and follow the project itself:
+
+```bash
+claude mcp add ragsql -- uvx --from "ragsql[mcp,local]" ragsql mcp --watch . --db ./.ragsql.duckdb --provider local
+```
+
+### Cursor (`.cursor/mcp.json`) & Claude Desktop, watching a folder
+
+`--watch` takes the folder explicitly, so no working directory or clone is needed. Replace `/path/to/notes` with the folder to index (an Obsidian vault works as is):
+
+```json
+{
+  "mcpServers": {
+    "ragsql": {
+      "command": "uvx",
+      "args": [
+        "--from", "ragsql[mcp,local]",
+        "ragsql", "mcp",
+        "--watch", "/path/to/notes",
+        "--db", "/path/to/notes/.ragsql.duckdb",
+        "--provider", "local"
+      ]
+    }
+  }
+}
 ```
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
@@ -337,7 +383,8 @@ These clients don't let you pick the working directory, so run from a clone and 
 
 Supported CLI & MCP flags:
 - `--db <path>`: Persist collections to a local `.duckdb` file (default `:memory:`).
-- `--provider mock|openai|ollama`: Choose offline deterministic mock (default), OpenAI (`OPENAI_API_KEY` env var), or local Ollama (`http://localhost:11434/v1`).
+- `--provider mock|openai|ollama|local`: Choose offline deterministic mock (default), OpenAI (`OPENAI_API_KEY` env var), local Ollama (`http://localhost:11434/v1`), or in-process embeddings (`local`, needs the `local` extra).
+- `--watch <dir>` / `--collection <name>` / `--poll-interval <seconds>`: With `mcp`, index a folder and keep it in sync (see above).
 - `--embed-model <name>` / `--llm-model <name>`: Override default embedding or LLM model names.
 - `--reranker mock|cohere|jina` / `--rerank-model <name>`: Choose the reranker (default offline `mock`; `cohere`/`jina` read `COHERE_API_KEY`/`JINA_API_KEY`) and override its default model.
 - `--allow-outside-root`: Allow `INGEST` to read files outside the working directory (off by default).

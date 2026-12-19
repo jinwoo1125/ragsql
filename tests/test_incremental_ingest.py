@@ -157,3 +157,21 @@ def test_a_backend_without_the_lookup_embeds_everything(tmp_path: Path) -> None:
     embedder.texts.clear()
     assert _ingest(engine).chunks_reused == 0
     assert len(embedder.texts) == total
+
+
+def test_the_probe_runs_once_per_engine_and_collection(tmp_path: Path) -> None:
+    _write(tmp_path, 3)
+    embedder = CountingEmbedder()
+    engine, _ = _engine(tmp_path, embedder)
+    _ingest(engine)
+    embedder.texts.clear()
+    _ingest(engine)
+    assert len(embedder.texts) == 1  # the probe
+    embedder.texts.clear()
+    _ingest(engine)
+    assert embedder.texts == []  # already verified for this engine
+    engine.execute("DROP COLLECTION kb")
+    _ingest(engine)
+    embedder.texts.clear()
+    _ingest(engine)
+    assert len(embedder.texts) == 1  # a dropped collection is verified again

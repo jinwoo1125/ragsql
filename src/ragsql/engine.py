@@ -235,6 +235,9 @@ class Engine:
         self.base_dir = base_dir
         self.allow_outside_root = allow_outside_root
         self._cache = _SemanticCache(threshold=semantic_cache_threshold)
+        # (collection, model) whose stored vectors this engine's embedder reproduced (#79):
+        # later INGESTs skip the probe, e.g. the folder watcher's one INGEST per file.
+        self._probed: set[tuple[str, str | None]] = set()
 
     def execute(self, sql: str, *, optimize: bool | None = None) -> ExecutionResult:
         """Parse, plan, optimize, and execute a RAGSQL statement."""
@@ -274,6 +277,7 @@ class Engine:
             t0 = time.perf_counter()
             dropped = self.backend.drop_collection(plan.collection)
             self._cache.invalidate_collection(plan.collection)
+            self._probed = {key for key in self._probed if key[0] != plan.collection}
             if trace is not None:
                 trace.append(
                     ExplainStep(
@@ -462,7 +466,9 @@ class Engine:
         ):
             stored = lookup(collection, unique)
         missing = [t for t in unique if t not in stored]
-        probe = next((t for t in unique if t in stored), None)
+        probe = None
+        if (collection, model) not in self._probed:
+            probe = next((t for t in unique if t in stored), None)
         batch = missing + ([probe] if probe is not None else [])
         fresh = (
             dict(zip(batch, self.embedder.embed(batch, model=model), strict=True)) if batch else {}
@@ -472,6 +478,8 @@ class Engine:
             if rest:
                 fresh.update(zip(rest, self.embedder.embed(rest, model=model), strict=True))
             stored = {}
+        elif probe is not None:
+            self._probed.add((collection, model))
         vectors = {**stored, **fresh}
         reused = sum(1 for t in texts if t in stored and t not in missing)
         return [vectors[t] for t in texts], reused, len(fresh)

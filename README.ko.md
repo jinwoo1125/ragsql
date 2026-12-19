@@ -293,11 +293,30 @@ uv run ragsql --allow-outside-root
 
 ---
 
-## MCP 서버 (Claude Code, Antigravity, Claude Desktop)
+## MCP 서버 (Claude Code, Cursor, Claude Desktop, Antigravity)
 
-RAGSQL은 로컬 **stdio MCP 서버**(`ragsql mcp`)를 제공합니다. 문법 문서가 포함된 `execute(sql)` 도구 하나를 노출하므로, AI 에이전트가 별도 설정 없이 RAG 컬렉션을 적재·조회·프로파일링할 수 있습니다(네트워크 포트를 열지 않음).
+RAGSQL은 로컬 **stdio MCP 서버**(`ragsql mcp`, 네트워크 포트를 열지 않음)를 제공하며, 도구는 세 가지입니다.
+
+- `search(query, k=5, mode="hybrid"|"vector"|"keyword", filters={...}, window=0, collection=...)`: 가장 관련 있는 청크를 JSON(`chunk_id`, `source`, `score`, `content`)으로 돌려줍니다. `filters`는 메타데이터 동등 조건이고, `window`는 같은 파일의 이웃 청크를 덧붙입니다.
+- `list_collections()`: 컬렉션과 청크 수를 JSON으로 돌려줍니다.
+- `execute(sql)`: 모든 RAGSQL 문장을 실행합니다. 설명에 문법이 들어 있으며, 나머지 작업(`INGEST`, `EXPLAIN ANALYZE`, `ASK`, `DELETE` 등)에 씁니다.
 
 선택 의존성 `mcp`가 필요합니다([설치](#설치) 참고). `INGEST` 경로는 서버의 작업 디렉터리를 기준으로 해석됩니다(다른 폴더를 읽으려면 `--allow-outside-root` 추가).
+
+### 폴더를 색인하고 계속 동기화하기 (`--watch`)
+
+명령 하나로 폴더(코드베이스, Obsidian 볼트, 메모 폴더)를 색인하고, 편집하는 동안에도 계속 검색 가능한 상태로 유지합니다.
+
+```bash
+uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --provider local
+```
+
+- **시작할 때** 폴더 아래 색인할 수 있는 파일을 모두 `files` 컬렉션(`--collection`으로 변경)에 적재합니다. 서버가 꺼져 있는 동안 지워진 파일은 정리합니다. `--db`를 쓰면 재시작 때 바뀐 청크만 다시 임베딩하므로(#79) 빠릅니다.
+- **실행 중에는** 폴더를 1초마다 훑습니다(`--poll-interval`). 새로 생기거나 고친 파일은 변경이 멈춘 뒤 다시 적재하고, 지우거나 이름을 바꾼 파일도 반영합니다. 그래서 편집 내용은 약 2초 안에 검색됩니다. 첫 동기화는 백그라운드에서 진행되므로 도구는 처음부터 응답합니다.
+- **색인 대상:** 텍스트와 코드(`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `pdf` extra가 있으면 `.pdf`, 주요 소스 파일)입니다. `.gitignore`를 따르고, 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, `.obsidian`, lock 파일, `.duckdb` 파일)은 건너뜁니다.
+- **오류:** 읽을 수 없는 파일은 stderr에 한 번 알리고, 파일이 바뀔 때까지 건너뜁니다. 감시는 계속됩니다.
+- **임베딩**은 평소처럼 `--provider`로 고릅니다. `local`은 서버 없이 의미 검색을 하고, 기본값 `mock`은 단어만 맞추므로 시작할 때 그렇다고 알려 줍니다.
+- `--watch`를 쓰면 `execute`의 `INGEST` 경로는 감시하는 폴더를 기준으로 해석되고, `search`의 기본 컬렉션은 그 폴더의 컬렉션입니다.
 
 ### Claude Code
 
@@ -305,6 +324,33 @@ RAGSQL은 로컬 **stdio MCP 서버**(`ragsql mcp`)를 제공합니다. 문법 �
 
 ```bash
 claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckdb
+```
+
+프로젝트 폴더 자체를 색인하고 따라가게 할 수도 있습니다.
+
+```bash
+claude mcp add ragsql -- uvx --from "ragsql[mcp,local]" ragsql mcp --watch . --db ./.ragsql.duckdb --provider local
+```
+
+### Cursor (`.cursor/mcp.json`) & Claude Desktop에서 폴더 감시
+
+`--watch`에 폴더를 직접 지정하므로 작업 디렉터리 설정이나 저장소 clone이 필요 없습니다. `/path/to/notes`를 색인할 폴더로 바꾸세요(Obsidian 볼트도 그대로 됩니다).
+
+```json
+{
+  "mcpServers": {
+    "ragsql": {
+      "command": "uvx",
+      "args": [
+        "--from", "ragsql[mcp,local]",
+        "ragsql", "mcp",
+        "--watch", "/path/to/notes",
+        "--db", "/path/to/notes/.ragsql.duckdb",
+        "--provider", "local"
+      ]
+    }
+  }
+}
 ```
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
@@ -336,7 +382,8 @@ claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckd
 
 지원하는 CLI & MCP 옵션:
 - `--db <path>`: 컬렉션을 로컬 `.duckdb` 파일에 저장합니다(기본값 `:memory:`).
-- `--provider mock|openai|ollama`: 오프라인 결정적 mock(기본값), OpenAI(`OPENAI_API_KEY` 환경 변수), 로컬 Ollama(`http://localhost:11434/v1`) 중에서 고릅니다.
+- `--provider mock|openai|ollama|local`: 오프라인 결정적 mock(기본값), OpenAI(`OPENAI_API_KEY` 환경 변수), 로컬 Ollama(`http://localhost:11434/v1`), 프로세스 안 임베딩(`local`, `local` extra 필요) 중에서 고릅니다.
+- `--watch <dir>` / `--collection <name>` / `--poll-interval <초>`: `mcp`와 함께 쓰면 폴더를 색인하고 계속 동기화합니다(위 참고).
 - `--embed-model <name>` / `--llm-model <name>`: 기본 임베딩 또는 LLM 모델 이름을 바꿉니다.
 - `--reranker mock|cohere|jina` / `--rerank-model <name>`: 리랭커를 고르고(기본값은 오프라인 `mock`, `cohere`/`jina`는 `COHERE_API_KEY`/`JINA_API_KEY`를 읽음) 기본 모델을 바꿉니다.
 - `--allow-outside-root`: `INGEST`가 작업 디렉터리 밖의 파일을 읽도록 허용합니다(기본값 꺼짐).
