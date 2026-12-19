@@ -33,17 +33,18 @@ def _text(result) -> str:  # type: ignore[no-untyped-def]
     return "\n".join(block.text for block in result.content)
 
 
-def test_lists_single_execute_tool_with_syntax_guide() -> None:
+def test_lists_search_list_and_execute_tools() -> None:
     server = build_server(Engine())
 
     async def run():  # type: ignore[no-untyped-def]
         async with Client(server) as client:
             return await client.list_tools()
 
-    tools = asyncio.run(run()).tools
-    assert [t.name for t in tools] == ["execute"]
-    assert "HYBRID MATCH" in (tools[0].description or "")
-    assert tools[0].input_schema["required"] == ["sql"]
+    tools = {t.name: t for t in asyncio.run(run()).tools}
+    assert sorted(tools) == ["execute", "list_collections", "search"]
+    assert "HYBRID MATCH" in (tools["execute"].description or "")
+    assert tools["execute"].input_schema["required"] == ["sql"]
+    assert tools["search"].input_schema["required"] == ["query"]
 
 
 def test_execute_ingest_select_and_ask(tmp_path: Path) -> None:
@@ -161,3 +162,130 @@ def test_execute_description_no_longer_advertises_absolute_paths() -> None:
 
     assert "absolute paths also work" not in EXECUTE_DESCRIPTION
     assert "must stay inside" in EXECUTE_DESCRIPTION
+
+
+def _tool(server, name: str, args: dict):  # type: ignore[no-untyped-def]
+    async def run():  # type: ignore[no-untyped-def]
+        async with Client(server) as client:
+            return await client.call_tool(name, args)
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "vector", "keyword"])
+def test_search_tool_equals_the_select_it_stands_for(tmp_path: Path, mode: str) -> None:
+    import json
+
+    from ragsql.mcp_server import search_sql
+
+    _write_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM 'docs/*.md' INTO kb WITH METADATA (team = 'hr')")
+    server = build_server(engine, default_collection="kb")
+    got = _tool(server, "search", {"query": "재택근무 신청", "k": 2, "mode": mode})
+    assert not got.is_error
+    rows = json.loads(_text(got))
+    sql = search_sql("재택근무 신청", "kb", k=2, mode=mode)
+    expected = engine.execute(sql, optimize=False).rows  # type: ignore[union-attr]
+    assert [r["chunk_id"] for r in rows] == [r["chunk_id"] for r in expected]
+    assert set(rows[0]) == {"chunk_id", "source", "score", "content"}
+    assert rows[0]["source"] == "docs/remote.md"
+
+
+def test_search_tool_filters_window_and_errors(tmp_path: Path) -> None:
+    import json
+
+    _write_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM 'docs/leave.md' INTO kb WITH METADATA (team = 'hr')")
+    engine.execute("INGEST FROM 'docs/remote.md' INTO kb WITH METADATA (team = 'it')")
+    server = build_server(engine)
+    filtered = _tool(
+        server,
+        "search",
+        {"query": "규정", "collection": "kb", "filters": {"team": "it"}, "window": 1},
+    )
+    assert [r["source"] for r in json.loads(_text(filtered))] == ["docs/remote.md"]
+    assert _tool(server, "search", {"query": "x"}).is_error  # no collection, nothing watched
+    bad_key = _tool(server, "search", {"query": "x", "collection": "kb", "filters": {"a b": 1}})
+    assert bad_key.is_error and "invalid filter key" in _text(bad_key)
+    injected = _tool(server, "search", {"query": "x' OR '1", "collection": "kb"})
+    assert not injected.is_error  # quotes are escaped, not interpreted
+
+
+def test_list_collections_tool(tmp_path: Path) -> None:
+    import json
+
+    _write_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM 'docs/*.md' INTO kb")
+    listed = json.loads(_text(_tool(build_server(engine), "list_collections", {})))
+    assert listed == [{"collection": "kb", "chunks": 2}]
+
+
+def test_stdio_watch_indexes_the_folder_and_follows_an_edit(tmp_path: Path) -> None:
+    import json
+    import os
+    import time
+
+    _write_docs(tmp_path)
+    (tmp_path / "docs" / ".gitignore").write_text("private.md\n", encoding="utf-8")
+    (tmp_path / "docs" / "private.md").write_text("비밀 재택근무 메모", encoding="utf-8")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "ragsql.cli",
+            "mcp",
+            "--watch",
+            str(tmp_path / "docs"),
+            "--poll-interval",
+            "0.1",
+        ],
+        cwd=str(tmp_path),
+    )
+
+    async def wait_for(client, predicate) -> list[dict]:  # type: ignore[no-untyped-def]
+        deadline = time.monotonic() + 20
+        while True:
+            got = await client.call_tool("search", {"query": "재택근무", "mode": "keyword"})
+            rows = json.loads(_text(got)) if not got.is_error else []
+            rows = [r for r in rows if r["score"] > 0]  # KEYWORD MATCH also lists 0-score rows
+            if predicate(rows) or time.monotonic() > deadline:
+                return rows
+            await asyncio.sleep(0.1)
+
+    async def run() -> tuple[list[dict], list[dict], list[dict]]:
+        async with Client(params) as client:
+            first = await wait_for(client, lambda rows: bool(rows))
+            listed = json.loads(_text(await client.call_tool("list_collections", {})))
+            edited = tmp_path / "docs" / "leave.md"
+            edited.write_text("연차 규정 개정: 재택근무 중 연차 사용 가능", encoding="utf-8")
+            stamp = time.time_ns() + 2_000_000_000
+            os.utime(edited, ns=(stamp, stamp))
+            second = await wait_for(client, lambda rows: len(rows) == 2)
+            return first, second, listed
+
+    first, second, listed = asyncio.run(run())
+    assert [r["source"] for r in first] == ["remote.md"]  # private.md is gitignored
+    assert sorted(r["source"] for r in second) == ["leave.md", "remote.md"]
+    assert listed == [{"collection": "files", "chunks": 2}]
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--watch", "."], "needs the 'mcp' mode"),
+        (["mcp", "--watch", "missing-dir"], "is not a directory"),
+        (["mcp", "--watch", ".", "--poll-interval", "0"], "--poll-interval must be > 0"),
+    ],
+)
+def test_watch_argument_guards(
+    args: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ragsql.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err

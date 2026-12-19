@@ -24,6 +24,7 @@ classifiers = [
 dependencies = [
     "lark>=1.2.2",
     "duckdb>=1.2.0",
+    "pathspec>=0.12.1",
 ]
 
 [project.urls]

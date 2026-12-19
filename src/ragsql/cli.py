@@ -333,6 +333,31 @@ def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
     return 0
 
 
+def _serve_watched(engine: Engine, args: argparse.Namespace, build_server: Any, err: TextIO) -> int:
+    """`ragsql mcp --watch DIR`: index DIR in the background and serve MCP on stdio."""
+    import threading
+
+    from ragsql.watch import FolderWatcher
+
+    root = args.watch.resolve()
+    engine.base_dir = root
+    if args.provider == "mock":
+        err.write(
+            "[ragsql watch] note: the mock embedder only matches words; for semantic search "
+            'use --provider local (pip install "ragsql[local]") or ollama/openai.\n'
+        )
+    lock = threading.Lock()
+    watcher = FolderWatcher(
+        engine, root, args.collection, lock=lock, interval=args.poll_interval, log=err
+    )
+    watcher.start()  # the first sync runs in the background; the tools work meanwhile
+    try:
+        build_server(engine, default_collection=args.collection, lock=lock).run("stdio")
+    finally:
+        watcher.stop()
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -380,6 +405,25 @@ def main(
         help="Reranker (default: offline mock); cohere/jina read COHERE_API_KEY/JINA_API_KEY.",
     )
     parser.add_argument("--rerank-model", help="Override the reranker's default model.")
+    parser.add_argument(
+        "--watch",
+        type=Path,
+        metavar="DIR",
+        help="With 'mcp': index DIR into a collection on start and keep it in step with the "
+        "folder (respects .gitignore and a default ignore list). INGEST paths resolve "
+        "against DIR.",
+    )
+    parser.add_argument(
+        "--collection",
+        default="files",
+        help="With --watch: the collection that mirrors the folder (default: files).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=1.0,
+        help="With --watch: seconds between folder scans (default: 1.0).",
+    )
     parser.add_argument("--embed-model", help="Override the provider's embedding model.")
     parser.add_argument("--llm-model", help="Override the provider's LLM model.")
     script_source = parser.add_mutually_exclusive_group()
@@ -399,6 +443,13 @@ def main(
     args.provider = args.provider or "mock"
     if args.mode == "demo" and (args.command is not None or args.file is not None):
         parser.error("demo takes no -c/--command or -f/--file")
+    if args.watch is not None:
+        if args.mode != "mcp":
+            parser.error("--watch needs the 'mcp' mode: ragsql mcp --watch DIR")
+        if not args.watch.is_dir():
+            parser.error(f"--watch: {args.watch} is not a directory")
+        if args.poll_interval <= 0:
+            parser.error("--poll-interval must be > 0")
     if args.reranker == "mock" and args.rerank_model:
         parser.error("--rerank-model needs --reranker cohere or jina")
     if args.provider == "mock" and (args.embed_model or args.llm_model):
@@ -454,8 +505,10 @@ def main(
                     "in the repository (or 'uv run --extra mcp ragsql mcp').\n"
                 )
                 return 1
-            build_server(engine).run("stdio")
-            return 0
+            if args.watch is None:
+                build_server(engine).run("stdio")
+                return 0
+            return _serve_watched(engine, args, build_server, err_stream)
         if args.command is not None:
             return run_script(engine, args.command, out_stream, err_stream)
         if args.file is not None:
