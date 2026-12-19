@@ -9,6 +9,8 @@ change data unless started with `--allow-writes`.
 from __future__ import annotations
 
 import json
+import socket
+import sys
 import threading
 import time
 from dataclasses import asdict
@@ -217,6 +219,21 @@ def _allowed_hosts(port: int) -> set[str]:
     return {f"{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
 
 
+class _UIServer(ThreadingHTTPServer):
+    """Refuses a port another process is already listening on, on every OS.
+
+    `HTTPServer` sets SO_REUSEADDR. On Windows that option lets a second socket bind a port
+    already in use, so a busy port would not be reported: take the port exclusively there.
+    """
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":  # pragma: no cover - Windows only
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def make_server(app: UIApp, port: int = 8765) -> ThreadingHTTPServer:
     """An HTTP server on 127.0.0.1 serving `app` (port 0 picks a free port)."""
 
@@ -253,4 +270,4 @@ def make_server(app: UIApp, port: int = 8765) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass  # quiet: the terminal shows only the URL
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return _UIServer(("127.0.0.1", port), Handler)
