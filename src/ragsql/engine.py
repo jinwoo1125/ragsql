@@ -373,7 +373,13 @@ class Engine:
 
         t1 = time.perf_counter()
         # Omitted EMBED USING reuses the collection's model; a different one is rejected on upsert.
-        model = plan.embed_model or self.backend.collection_embed_model(plan.collection)
+        # A provider with a `record_model` (the local one) names its default on a new collection,
+        # so a later change of that default is rejected too instead of mixing embeddings.
+        model = (
+            plan.embed_model
+            or self.backend.collection_embed_model(plan.collection)
+            or getattr(self.embedder, "record_model", None)
+        )
         embed_model = model or "default"
         vectors = self.embedder.embed([c.content for c in text_chunks], model=model)
         if trace is not None:

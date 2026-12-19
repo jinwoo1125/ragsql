@@ -131,7 +131,7 @@ def test_model_flags_need_a_real_provider(flag: str, capsys: pytest.CaptureFixtu
     with pytest.raises(SystemExit) as exc:
         main([flag, "x", "-c", "SHOW COLLECTIONS;"])
     assert exc.value.code == 2
-    assert "need --provider ollama or openai" in capsys.readouterr().err
+    assert "need --provider ollama, openai or local" in capsys.readouterr().err
 
 
 def test_model_flags_are_accepted_with_a_real_provider() -> None:

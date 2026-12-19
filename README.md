@@ -62,6 +62,8 @@ pip install ragsql
 pip install "ragsql[mcp]"
 # with PDF ingest:
 pip install "ragsql[pdf]"
+# with in-process embeddings (no server, no API key):
+pip install "ragsql[local]"
 ```
 
 To run the examples and benchmarks, or to contribute, install from source:
@@ -193,6 +195,27 @@ local_engine = Engine(
     ),
 )
 ```
+
+### Local Embeddings Without a Server (`ragsql[local]`)
+
+`--provider local` embeds in-process with [fastembed](https://github.com/qdrant/fastembed) (ONNX Runtime, no PyTorch): no Ollama server and no API key. The LLM for `ASK` stays the offline mock.
+
+```bash
+pip install "ragsql[local]"
+ragsql --provider local -c "INGEST FROM 'docs/*.md' INTO kb; SELECT source FROM kb WHERE content SIMILAR TO 'how many vacation days carry over' LIMIT 3;"
+```
+
+```python
+from ragsql import Engine
+from ragsql.providers import LocalEmbeddingProvider
+
+engine = Engine(embedder=LocalEmbeddingProvider())  # default_model="google/embeddinggemma-300m"
+```
+
+- **Default model:** `google/embeddinggemma-300m` (768-dim, multilingual, 2048-token window; Gemma terms). On the hard-negative benchmark it scores the same as Ollama's `embeddinggemma` (vector MRR@5 0.911, against 0.644 for the mock). The comparison of candidates is in [#81](https://github.com/jinwoo1125/ragsql/issues/81).
+- **First use downloads the model once** (about 1.2 GB) into `FASTEMBED_CACHE_PATH`, or else a per-user cache (`~/.cache/ragsql/models`, `~/Library/Caches/ragsql/models` on macOS, `%LOCALAPPDATA%\ragsql\models` on Windows). After that it works offline.
+- **Other models:** any fastembed text model via `--embed-model` or `EMBED USING '<model>'`, e.g. `minishlab/potion-multilingual-128M` (0.5 GB, much faster, lower quality).
+- **The model is recorded on the collection.** An `INGEST` without `EMBED USING` stores the model id, so a collection is never extended with vectors from a different model.
 
 ### Real Rerankers (Cohere, Jina, self-hosted)
 

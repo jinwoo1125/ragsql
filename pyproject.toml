@@ -47,6 +47,9 @@ dev = [
 pdf = [
     "pypdf>=5.0.0",
 ]
+local = [
+    "fastembed>=0.10.0",
+]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/assets", "/.github"]

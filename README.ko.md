@@ -62,6 +62,8 @@ pip install ragsql
 pip install "ragsql[mcp]"
 # PDF 적재 포함:
 pip install "ragsql[pdf]"
+# 서버·API 키 없이 프로세스 안에서 임베딩:
+pip install "ragsql[local]"
 ```
 
 예제·벤치마크를 실행하거나 기여하려면 소스에서 설치하세요.
@@ -193,6 +195,27 @@ local_engine = Engine(
     ),
 )
 ```
+
+### 서버 없이 로컬 임베딩 (`ragsql[local]`)
+
+`--provider local`은 [fastembed](https://github.com/qdrant/fastembed)(ONNX Runtime, PyTorch 없음)로 프로세스 안에서 임베딩합니다. Ollama 서버도 API 키도 필요 없습니다. `ASK`용 LLM은 오프라인 mock 그대로입니다.
+
+```bash
+pip install "ragsql[local]"
+ragsql --provider local -c "INGEST FROM 'docs/*.md' INTO kb; SELECT source FROM kb WHERE content SIMILAR TO '연차는 며칠까지 이월되나요' LIMIT 3;"
+```
+
+```python
+from ragsql import Engine
+from ragsql.providers import LocalEmbeddingProvider
+
+engine = Engine(embedder=LocalEmbeddingProvider())  # default_model="google/embeddinggemma-300m"
+```
+
+- **기본 모델:** `google/embeddinggemma-300m`(768차원, 다국어, 2048토큰, Gemma 이용 약관). 하드 네거티브 벤치마크에서 Ollama `embeddinggemma`와 같은 점수입니다(벡터 MRR@5 0.911, mock은 0.644). 후보 비교는 [#81](https://github.com/jinwoo1125/ragsql/issues/81)에 있습니다.
+- **첫 사용 때 모델을 한 번 내려받습니다**(약 1.2 GB). 위치는 `FASTEMBED_CACHE_PATH`, 없으면 사용자 캐시(`~/.cache/ragsql/models`, macOS는 `~/Library/Caches/ragsql/models`, Windows는 `%LOCALAPPDATA%\ragsql\models`)입니다. 그다음부터는 오프라인으로 동작합니다.
+- **다른 모델:** fastembed 텍스트 모델이면 `--embed-model`이나 `EMBED USING '<model>'`로 고를 수 있습니다. 예: `minishlab/potion-multilingual-128M`(0.5 GB, 훨씬 빠르지만 품질은 낮음).
+- **모델은 컬렉션에 기록됩니다.** `EMBED USING` 없는 `INGEST`도 모델 id를 저장하므로, 다른 모델의 벡터가 한 컬렉션에 섞이지 않습니다.
 
 ### 실제 리랭커 연결 (Cohere, Jina, 자체 호스팅)
 
