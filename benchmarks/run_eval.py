@@ -21,6 +21,7 @@ from ragsql.backends import ChunkRecord, DuckDBBackend
 from ragsql.cli import _PROVIDER_DEFAULTS, _RERANKER_DEFAULTS, _build_providers
 from ragsql.providers import (
     EmbeddingProvider,
+    LocalEmbeddingProvider,
     MockEmbeddingProvider,
     MockRerankerProvider,
     OpenAICompatEmbeddingProvider,
@@ -217,6 +218,12 @@ def _fmt(m: dict[str, float | int]) -> str:
 def _make_embedder(args: argparse.Namespace) -> EmbeddingProvider:
     if args.provider == "mock":
         return MockEmbeddingProvider()
+    if args.provider == "local":  # in-process fastembed; needs the 'local' extra
+        if args.base_url:
+            raise SystemExit("--base-url needs --provider ollama or openai")
+        return LocalEmbeddingProvider(
+            **({"default_model": args.embed_model} if args.embed_model else {})
+        )
     default_url, default_model, _ = _PROVIDER_DEFAULTS[args.provider]
     return OpenAICompatEmbeddingProvider(
         base_url=args.base_url or default_url,
@@ -227,8 +234,8 @@ def _make_embedder(args: argparse.Namespace) -> EmbeddingProvider:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="RAGSQL retrieval / optimizer benchmark.")
-    parser.add_argument("--provider", choices=["mock", "ollama", "openai"], default="mock")
-    parser.add_argument("--embed-model", help="Embedding model (ollama/openai only).")
+    parser.add_argument("--provider", choices=["mock", "ollama", "openai", "local"], default="mock")
+    parser.add_argument("--embed-model", help="Embedding model (ollama/openai/local only).")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL (ollama/openai only).")
     parser.add_argument("--reranker", choices=["mock", *_RERANKER_DEFAULTS], default="mock")
     parser.add_argument("--rerank-model", help="Reranker model (cohere/jina only).")
