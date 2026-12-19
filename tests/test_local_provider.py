@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import io
-import sys
-import types
 from pathlib import Path
 from typing import Any
 
@@ -21,50 +19,12 @@ from ragsql.providers import (
 )
 from ragsql.providers import local as local_mod
 
-DIM = 8
 
-
-class FakeTextEmbedding:
-    """Records how fastembed is used; vectors depend only on (model, text)."""
-
-    loads: list[tuple[str, str]] = []
-    calls: list[tuple[str, list[str], int]] = []
-    fail: Exception | None = None
-
-    def __init__(self, model_name: str, *, cache_dir: str | None = None) -> None:
-        if FakeTextEmbedding.fail is not None:
-            raise FakeTextEmbedding.fail
-        FakeTextEmbedding.loads.append((model_name, str(cache_dir)))
-        self.model_name = model_name
-
-    def embed(self, texts: list[str], batch_size: int = 256) -> Any:
-        FakeTextEmbedding.calls.append((self.model_name, list(texts), batch_size))
-        for text in texts:
-            seed = sum(map(ord, self.model_name + text))
-            yield [float((seed * (i + 3)) % 17 + 1) for i in range(DIM)]
-
-
-@pytest.fixture
-def fake_fastembed(monkeypatch: pytest.MonkeyPatch) -> type[FakeTextEmbedding]:
-    module = types.ModuleType("fastembed")
-    module.TextEmbedding = FakeTextEmbedding  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fastembed", module)
-    FakeTextEmbedding.loads, FakeTextEmbedding.calls, FakeTextEmbedding.fail = [], [], None
-    return FakeTextEmbedding
-
-
-@pytest.fixture
-def no_fastembed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "fastembed", None)  # import raises ImportError
-
-
-def test_embed_loads_the_default_model_once(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
-) -> None:
+def test_embed_loads_the_default_model_once(fake_fastembed: Any, tmp_path: Path) -> None:
     provider = LocalEmbeddingProvider(cache_dir=tmp_path, batch_size=4)
     first = provider.embed(["a", "b"])
     again = provider.embed(["a"])
-    assert len(first) == 2 and all(len(v) == DIM for v in first)
+    assert len(first) == 2 and all(len(v) == 8 for v in first)
     assert all(isinstance(x, float) for x in first[0])
     assert again[0] == first[0]
     assert fake_fastembed.loads == [(DEFAULT_LOCAL_MODEL, str(tmp_path))]
@@ -72,9 +32,7 @@ def test_embed_loads_the_default_model_once(
     assert provider.embed([]) == []
 
 
-def test_embed_with_another_model_loads_it_separately(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
-) -> None:
+def test_embed_with_another_model_loads_it_separately(fake_fastembed: Any, tmp_path: Path) -> None:
     provider = LocalEmbeddingProvider(cache_dir=tmp_path)
     provider.embed(["a"])
     other = provider.embed(["a"], model="minishlab/potion-multilingual-128M")
@@ -86,9 +44,7 @@ def test_embed_with_another_model_loads_it_separately(
     assert other != provider.embed(["a"])
 
 
-def test_load_failure_names_the_model_and_cache(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
-) -> None:
+def test_load_failure_names_the_model_and_cache(fake_fastembed: Any, tmp_path: Path) -> None:
     fake_fastembed.fail = OSError("no network")
     provider = LocalEmbeddingProvider(cache_dir=tmp_path)
     with pytest.raises(RuntimeError) as exc:
@@ -103,7 +59,7 @@ def test_missing_extra_is_reported(no_fastembed: None) -> None:
         LocalEmbeddingProvider()
 
 
-def test_batch_size_is_validated(fake_fastembed: type[FakeTextEmbedding]) -> None:
+def test_batch_size_is_validated(fake_fastembed: Any) -> None:
     with pytest.raises(ValueError, match="batch_size"):
         LocalEmbeddingProvider(batch_size=0)
 
@@ -117,9 +73,7 @@ def test_model_cache_location(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert "fastembed_cache" not in str(default)  # not fastembed's temp-dir default
 
 
-def test_ingest_records_the_local_model_id(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
-) -> None:
+def test_ingest_records_the_local_model_id(fake_fastembed: Any, tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("연차 이월은 최대 5일까지 가능합니다.", encoding="utf-8")
     backend = DuckDBBackend()
     engine = Engine(
@@ -133,9 +87,7 @@ def test_ingest_records_the_local_model_id(
     assert {name for name, _, _ in fake_fastembed.calls} == {DEFAULT_LOCAL_MODEL}
 
 
-def test_a_changed_default_model_is_rejected_on_upsert(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
-) -> None:
+def test_a_changed_default_model_is_rejected_on_upsert(fake_fastembed: Any, tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("first", encoding="utf-8")
     backend = DuckDBBackend()
     old = LocalEmbeddingProvider(cache_dir=tmp_path, default_model="old/model")
@@ -150,7 +102,7 @@ def test_a_changed_default_model_is_rejected_on_upsert(
 
 
 def test_a_mock_collection_is_not_silently_extended_with_local_vectors(
-    fake_fastembed: type[FakeTextEmbedding], tmp_path: Path
+    fake_fastembed: Any, tmp_path: Path
 ) -> None:
     (tmp_path / "a.md").write_text("first", encoding="utf-8")
     backend = DuckDBBackend()
@@ -173,7 +125,7 @@ def test_providers_without_record_model_keep_recording_default(tmp_path: Path) -
 
 
 def test_cli_builds_the_local_embedder_and_keeps_the_mock_llm(
-    fake_fastembed: type[FakeTextEmbedding],
+    fake_fastembed: Any,
 ) -> None:
     kwargs = _build_providers("local", None, None)
     assert isinstance(kwargs["embedder"], LocalEmbeddingProvider)
@@ -185,7 +137,7 @@ def test_cli_builds_the_local_embedder_and_keeps_the_mock_llm(
 
 
 def test_cli_local_accepts_embed_model_and_rejects_llm_model(
-    fake_fastembed: type[FakeTextEmbedding], capsys: pytest.CaptureFixture[str]
+    fake_fastembed: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = io.StringIO()
     rc = main(["--provider", "local", "--embed-model", "x/y", "-c", "SHOW COLLECTIONS;"], out=out)

@@ -77,10 +77,19 @@ uv sync --extra mcp      # 기본 + MCP 서버
 
 ## 빠른 시작 (1분)
 
-소스 checkout에서 실행하세요(데모 파일은 패키지에 포함되지 않습니다).
+`pip install` 뒤에 `ragsql demo`를 실행하면, 패키지에 들어 있는 작은 사내 규정 문서(18개, 한국어·영어)를 적재하고 키워드 검색과 의미 검색 비교, `EXPLAIN ANALYZE` 아래의 필터 + 하이브리드 검색, 출처가 달린 `ASK`를 차례로 보여 줍니다.
 
 ```bash
-# 엔드투엔드 데모 실행 (API 키 없이 완전히 오프라인으로 동작)
+pip install "ragsql[local]"   # 프로세스 안에서 실제 의미 검색. 첫 실행 때 약 1.2 GB 다운로드
+ragsql demo                   # 모델이 캐시된 뒤에는 약 1초
+```
+
+`local` extra가 없으면 `ragsql demo`는 오프라인 mock 임베딩으로 실행되고, 실제 임베딩을 쓰는 방법을 안내합니다. `--provider`로 다른 임베딩을 고를 수 있고, `--db`를 주면 데모 컬렉션을 파일에 남깁니다.
+
+소스 checkout에서는:
+
+```bash
+# 엔드투엔드 데모 스크립트 실행 (API 키 없이 완전히 오프라인으로 동작)
 uv run ragsql -f examples/demo.sql
 
 # 대화형 SQL 셸 실행

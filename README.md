@@ -77,10 +77,19 @@ uv sync --extra mcp      # core + MCP server
 
 ## Quickstart (1 Minute)
 
-From a source checkout (the demo files are not in the package):
+After `pip install`, `ragsql demo` ingests a small handbook shipped in the package (18 files, Korean and English) and walks through keyword vs. semantic search, a filtered hybrid search under `EXPLAIN ANALYZE`, and `ASK` with citations:
 
 ```bash
-# Run the end-to-end demo (works completely offline without API keys)
+pip install "ragsql[local]"   # real semantic search in-process; first run downloads ~1.2 GB
+ragsql demo                   # about 1 s once the model is cached
+```
+
+Without the `local` extra, `ragsql demo` runs on the offline mock embedder and says how to get real embeddings. `--provider` picks another embedder, and `--db` keeps the demo collection in a file.
+
+From a source checkout:
+
+```bash
+# Run the end-to-end demo script (works completely offline without API keys)
 uv run ragsql -f examples/demo.sql
 
 # Launch the interactive SQL shell
