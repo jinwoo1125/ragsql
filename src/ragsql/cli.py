@@ -345,8 +345,9 @@ def main(
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=["mcp"],
-        help="'mcp' runs a local stdio MCP server for AI agents (requires the 'mcp' extra).",
+        choices=["mcp", "demo"],
+        help="'mcp' runs a local stdio MCP server for AI agents (requires the 'mcp' extra); "
+        "'demo' runs a short tour on a sample corpus (local embeddings if installed).",
     )
     parser.add_argument(
         "--db",
@@ -361,7 +362,7 @@ def main(
     parser.add_argument(
         "--provider",
         choices=["mock", "openai", "ollama", "local"],
-        default="mock",
+        default=None,
         help="Embedding/LLM provider (default: offline mock). openai reads OPENAI_API_KEY; "
         "local embeds in-process (requires the 'local' extra) and keeps the mock LLM.",
     )
@@ -392,6 +393,10 @@ def main(
         help="Execute a RAGSQL script file and exit.",
     )
     args = parser.parse_args(argv)
+    provider_given = args.provider is not None
+    args.provider = args.provider or "mock"
+    if args.mode == "demo" and (args.command is not None or args.file is not None):
+        parser.error("demo takes no -c/--command or -f/--file")
     if args.reranker == "mock" and args.rerank_model:
         parser.error("--rerank-model needs --reranker cohere or jina")
     if args.provider == "mock" and (args.embed_model or args.llm_model):
@@ -407,6 +412,16 @@ def main(
         providers = _build_providers(
             args.provider, args.embed_model, args.llm_model, args.reranker, args.rerank_model
         )
+        if args.mode == "demo":
+            from ragsql.demo import demo_providers
+
+            # The demo picks local embeddings when installed, unless --provider says otherwise.
+            explicit = providers if provider_given else None
+            providers, embedder_label, local = demo_providers(explicit)
+            providers = {
+                **_build_providers("mock", None, None, args.reranker, args.rerank_model),
+                **providers,
+            }
     except RuntimeError as exc:  # e.g. --provider local without the 'local' extra
         err_stream.write(f"Error: {exc}\n")
         return 1
@@ -417,6 +432,15 @@ def main(
         **providers,
     )
     try:
+        if args.mode == "demo":
+            from ragsql.demo import DOCS_DIR, run_demo
+
+            engine.base_dir = DOCS_DIR  # the shipped corpus, wherever the package is installed
+            try:
+                return run_demo(engine, embedder_label, local=local, out=out_stream)
+            except EXPECTED_ERRORS as exc:
+                err_stream.write(f"Error: {exc}\n")
+                return 1
         if args.mode == "mcp":
             try:
                 from ragsql.mcp_server import build_server
