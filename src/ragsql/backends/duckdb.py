@@ -102,8 +102,15 @@ class CostConfig:
     On 50k real embeddings, over-fetch was about 2x (1.9-2.6x) faster than filtered HNSW
     from 50% down to 5% selectivity. Its recall@10 was 0.990-0.996, against 0.992-1.000 for
     filtered HNSW. At 1% selectivity, exact search beat filtered HNSW. A threshold above 1
-    turns that path off. Whatever the path, a search that comes up short is rerun exactly,
-    so results are never short.
+    turns that path off.
+
+    `hnsw_overfetch_fallback`: what an over-fetch that comes up short (fewer than k
+    candidates pass the filter) reruns. "filtered" (the default since #68) reruns it with
+    filtered HNSW, which does not depend on where the filter's rows lie: on 50k real
+    embeddings, a filter whose rows were all far from the query went from 20.3 to 15.7 ms,
+    and random filters, which come up short in 2-6% of searches, got no slower. "exact"
+    reruns exact search, as before. Whatever the path, a search that is still short is
+    rerun exactly, so results are never short.
     """
 
     single_scan_max_rows: int = 500
@@ -111,6 +118,7 @@ class CostConfig:
     hnsw_overfetch_min_selectivity: float = 0.05
     hnsw_filtered_min_selectivity: float = 0.02
     hnsw_overfetch_max_candidates: int = 2000
+    hnsw_overfetch_fallback: str = "filtered"
 
     def __post_init__(self) -> None:
         if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
@@ -126,6 +134,9 @@ class CostConfig:
         got = self.hnsw_overfetch_max_candidates
         if type(got) is not int or got < 1:
             raise ValueError(f"hnsw_overfetch_max_candidates must be a positive int, got {got!r}")
+        if self.hnsw_overfetch_fallback not in ("filtered", "exact"):
+            got = self.hnsw_overfetch_fallback
+            raise ValueError(f"hnsw_overfetch_fallback must be 'filtered' or 'exact', got {got!r}")
 
 
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
@@ -1355,7 +1366,8 @@ class DuckDBBackend:
         ordered by (score desc, rowid asc), so scores and tie order match exact search: only
         which rows make the top k is approximate. Over-fetch (#66) applies the filter to the
         unfiltered candidates in the shadow table, with the same compiled predicate as exact
-        search; fewer than k survivors rerun exactly.
+        search; fewer than k survivors rerun with filtered HNSW (`hnsw_overfetch_fallback`,
+        #68), and a filtered search that is short too reruns exactly.
         """
         dim, path, _, overfetch = route
         k = plan.candidate_limit
@@ -1372,6 +1384,20 @@ class DuckDBBackend:
             sql, filter_params = _ann_sql(plan, dim)
             params = [*filter_params, query_embedding, k]
         ids = [str(r[0]) for r in self._conn.execute(sql, params).fetchall()]
+        if (
+            path == "overfetch"
+            and len(ids) < k
+            and self.cost_config.hnsw_overfetch_fallback == "filtered"
+        ):
+            # Over-fetch came up short: the filter's rows lie away from the query, or the
+            # sample overestimated them. Filtered HNSW does not depend on where they lie
+            # (#68: far-cluster filters 20.3 -> 15.7 ms against an exact rerun).
+            path = "filtered"
+            sql, filter_params = _ann_sql(plan, dim)
+            ids = [
+                str(r[0])
+                for r in self._conn.execute(sql, [*filter_params, query_embedding, k]).fetchall()
+            ]
         # Never return a short result. Without a filter, k rows exist unless the collection
         # is smaller. With one, how many rows match is unknown, so fewer than k candidates
         # always go to the exact path (which also returns a filter's every match when fewer
