@@ -30,6 +30,7 @@ from ragsql.parser import ParseError
 from ragsql.planner import PlanError
 from ragsql.providers import (
     HTTPRerankerProvider,
+    LocalEmbeddingProvider,
     OpenAICompatEmbeddingProvider,
     OpenAICompatLLMProvider,
 )
@@ -68,7 +69,10 @@ def _build_providers(
 ) -> dict[str, Any]:
     """Return Engine provider kwargs; `mock` keeps the Engine's offline defaults."""
     kwargs: dict[str, Any] = {}
-    if provider != "mock":
+    if provider == "local":  # in-process embeddings only; the LLM stays the offline mock
+        local_kw = {"default_model": embed_model} if embed_model else {}
+        kwargs["embedder"] = LocalEmbeddingProvider(**local_kw)
+    elif provider != "mock":
         base_url, default_embed, default_llm = _PROVIDER_DEFAULTS[provider]
         api_key = "" if provider == "ollama" else None  # never forward OPENAI_API_KEY to Ollama
         kwargs["embedder"] = OpenAICompatEmbeddingProvider(
@@ -356,9 +360,10 @@ def main(
     )
     parser.add_argument(
         "--provider",
-        choices=["mock", "openai", "ollama"],
+        choices=["mock", "openai", "ollama", "local"],
         default="mock",
-        help="Embedding/LLM provider (default: offline mock). openai reads OPENAI_API_KEY.",
+        help="Embedding/LLM provider (default: offline mock). openai reads OPENAI_API_KEY; "
+        "local embeds in-process (requires the 'local' extra) and keeps the mock LLM.",
     )
     parser.add_argument(
         "--allow-outside-root",
@@ -390,19 +395,26 @@ def main(
     if args.reranker == "mock" and args.rerank_model:
         parser.error("--rerank-model needs --reranker cohere or jina")
     if args.provider == "mock" and (args.embed_model or args.llm_model):
-        parser.error("--embed-model/--llm-model need --provider ollama or openai")
+        parser.error("--embed-model/--llm-model need --provider ollama, openai or local")
+    if args.provider == "local" and args.llm_model:
+        parser.error("--llm-model needs --provider ollama or openai (local embeds only)")
 
     in_stream = inp or sys.stdin
     out_stream = out or sys.stdout
     err_stream = err or sys.stderr
 
+    try:
+        providers = _build_providers(
+            args.provider, args.embed_model, args.llm_model, args.reranker, args.rerank_model
+        )
+    except RuntimeError as exc:  # e.g. --provider local without the 'local' extra
+        err_stream.write(f"Error: {exc}\n")
+        return 1
     engine = Engine(
         backend=DuckDBBackend(args.db),
         optimize=not args.no_optimize,
         allow_outside_root=args.allow_outside_root,
-        **_build_providers(
-            args.provider, args.embed_model, args.llm_model, args.reranker, args.rerank_model
-        ),
+        **providers,
     )
     try:
         if args.mode == "mcp":
