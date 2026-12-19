@@ -111,6 +111,13 @@ class CostConfig:
     and random filters, which come up short in 2-6% of searches, got no slower. "exact"
     reruns exact search, as before. Whatever the path, a search that is still short is
     rerun exactly, so results are never short.
+
+    `hnsw_float_exact_scan`: on an indexed collection, a filtered search that runs exactly
+    (below `hnsw_filtered_min_selectivity`, or the rerun of a short index search) finds its
+    candidates with FLOAT cosine on the in-memory index table, then rescores them in DOUBLE
+    on the main table (#72). Every row within FLOAT's error of the k-th score is rescored,
+    so the rows, scores and tie order are those of the DOUBLE exact search. On 50k real
+    embeddings it took 13-15 ms against 17-23 ms. False keeps the DOUBLE scan.
     """
 
     single_scan_max_rows: int = 500
@@ -119,6 +126,7 @@ class CostConfig:
     hnsw_filtered_min_selectivity: float = 0.02
     hnsw_overfetch_max_candidates: int = 2000
     hnsw_overfetch_fallback: str = "filtered"
+    hnsw_float_exact_scan: bool = True
 
     def __post_init__(self) -> None:
         if type(self.single_scan_max_rows) is not int or self.single_scan_max_rows < 0:
@@ -134,6 +142,9 @@ class CostConfig:
         got = self.hnsw_overfetch_max_candidates
         if type(got) is not int or got < 1:
             raise ValueError(f"hnsw_overfetch_max_candidates must be a positive int, got {got!r}")
+        if type(self.hnsw_float_exact_scan) is not bool:
+            got = self.hnsw_float_exact_scan
+            raise ValueError(f"hnsw_float_exact_scan must be a bool, got {got!r}")
         if self.hnsw_overfetch_fallback not in ("filtered", "exact"):
             got = self.hnsw_overfetch_fallback
             raise ValueError(f"hnsw_overfetch_fallback must be 'filtered' or 'exact', got {got!r}")
@@ -221,6 +232,37 @@ def _ann_sql(plan: SelectPlan, dim: int, *, with_filter: bool = True) -> tuple[s
     sql = (
         f"SELECT chunk_id FROM {_vec_table(plan.collection)}{where_sql} "
         f"ORDER BY array_cosine_distance(e, CAST(? AS FLOAT[{dim}])) LIMIT ?"
+    )
+    return sql, params
+
+
+def _float_scan_margin(dim: int) -> float:
+    """How far below the k-th FLOAT cosine an exact-top-k row's FLOAT cosine can lie (#72).
+
+    A FLOAT dot product of unit-scale vectors is off by at most about dim * 2^-24, and the
+    two norms and the casts add as much again; 16x that covers it with room to spare
+    (7.3e-4 at 768 dims, against about 1e-7 actually seen on real embeddings).
+    """
+    return 16 * dim * 2.0**-24
+
+
+def _float_exact_sql(plan: SelectPlan, dim: int) -> tuple[str, list[Any]]:
+    """Candidates for an exact filtered top k, found with FLOAT cosine on the shadow (#72).
+
+    Every row whose FLOAT score is within the error margin of the k-th FLOAT score is kept
+    (and every row whose FLOAT score is NaN), so the DOUBLE rescore sees every row that can
+    be in the exact top k, ties included. The filter is a bare conjunction, which DuckDB
+    pushes into the scan instead of using the HNSW index. Params: embedding, the filter's
+    params, k, margin.
+    """
+    assert plan.metadata_filter is not None
+    clause, params = _compile_predicate(plan.metadata_filter)
+    sql = (
+        "WITH c AS (SELECT chunk_id, _f, COALESCE(CASE WHEN isnan(_f) THEN NULL ELSE _f END, "
+        f"-2.0) AS f FROM (SELECT chunk_id, array_cosine_similarity(e, CAST(? AS FLOAT[{dim}])) "
+        f"AS _f FROM {_vec_table(plan.collection)} WHERE {clause})) "
+        "SELECT chunk_id FROM c WHERE _f IS NULL OR isnan(_f) OR f >= "
+        "(SELECT min(f) FROM (SELECT f FROM c ORDER BY f DESC LIMIT ?)) - ?"
     )
     return sql, params
 
@@ -1367,16 +1409,19 @@ class DuckDBBackend:
         which rows make the top k is approximate. Over-fetch (#66) applies the filter to the
         unfiltered candidates in the shadow table, with the same compiled predicate as exact
         search; fewer than k survivors rerun with filtered HNSW (`hnsw_overfetch_fallback`,
-        #68), and a filtered search that is short too reruns exactly.
+        #68), and a filtered search that is short too reruns exactly: with the FLOAT scan of
+        the shadow (#72) unless `hnsw_float_exact_scan` is off, else on the DOUBLE path.
         """
         dim, path, _, overfetch = route
         k = plan.candidate_limit
         assert k is not None
-        if path == "exact" or not self._ensure_shadow(plan.collection):
-            return None
         if not any(query_embedding):
             # A zero query vector scores every row 0: exact search keeps scan order.
             return None
+        if not self._ensure_shadow(plan.collection):
+            return None
+        if path == "exact":
+            return self._float_exact(plan, dim, query_embedding)
         if path == "overfetch":
             sql, filter_params = _overfetch_sql(plan, dim)
             params = [query_embedding, overfetch, *filter_params, query_embedding, k]
@@ -1404,7 +1449,28 @@ class DuckDBBackend:
         # than k rows match).
         rows = self._row_count(plan.collection) or 0
         if len(ids) < (min(k, rows) if path == "hnsw" else k):
+            return self._float_exact(plan, dim, query_embedding)
+        return self._rescore(plan, ids, query_embedding)
+
+    def _float_exact(
+        self, plan: SelectPlan, dim: int, query_embedding: list[float]
+    ) -> list[SearchHit] | None:
+        """The exact filtered top k via a FLOAT scan of the shadow (#72); None for the DOUBLE
+        exact path (no filter, or `hnsw_float_exact_scan` off)."""
+        if plan.metadata_filter is None or not self.cost_config.hnsw_float_exact_scan:
             return None
+        k = plan.candidate_limit
+        assert k is not None
+        sql, filter_params = _float_exact_sql(plan, dim)
+        params = [query_embedding, *filter_params, k, _float_scan_margin(dim)]
+        ids = [str(r[0]) for r in self._conn.execute(sql, params).fetchall()]
+        return self._rescore(plan, ids, query_embedding)[:k] if ids else []
+
+    def _rescore(
+        self, plan: SelectPlan, ids: list[str], query_embedding: list[float]
+    ) -> list[SearchHit]:
+        """The candidates' full rows, scored with the exact DOUBLE cosine and ordered like
+        exact search: (score desc, rowid asc)."""
         table = f'"{_table_name(plan.collection)}"'
         scored = self._conn.execute(
             "SELECT chunk_id, doc_id, source, content, metadata, "
@@ -1425,6 +1491,8 @@ class DuckDBBackend:
             return _overfetch_sql(plan, route[0])[0]
         if route is not None and route[1] != "exact":
             return _ann_sql(plan, route[0])[0]
+        if route is not None and self._float_exact_applies(plan, route):
+            return _float_exact_sql(plan, route[0])[0]
         use_postings = self._uses_postings(plan)
         single_scan = self._single_scan(plan, use_postings)
         return _build_select_sql(plan, bm25_indexed=use_postings, single_scan=single_scan)[0]
@@ -1444,6 +1512,11 @@ class DuckDBBackend:
                 )
             if path == "filtered":
                 return f"hnsw filtered (approximate, selectivity~{sel:.3f}, rows={rows})"
+            if sel is not None and self._float_exact_applies(plan, route):
+                return (
+                    f"exact float32 scan + double rescore (selectivity~{sel:.3f} < "
+                    f"{self.cost_config.hnsw_filtered_min_selectivity:g}, rows={rows})"
+                )
             if sel is not None:
                 exact = self._exact_path(plan)
                 reason = (
@@ -1452,6 +1525,17 @@ class DuckDBBackend:
                 )
                 return f"{reason}, {exact}" if exact else reason
         return self._exact_path(plan)
+
+    def _float_exact_applies(
+        self, plan: SelectPlan, route: tuple[int, str, float | None, int | None]
+    ) -> bool:
+        """Whether an exact route on an indexed collection takes the FLOAT scan (#72)."""
+        return (
+            route[1] == "exact"
+            and route[2] is not None  # selectivity known, so the shadow exists
+            and plan.metadata_filter is not None
+            and self.cost_config.hnsw_float_exact_scan
+        )
 
     def _exact_path(self, plan: SelectPlan) -> str | None:
         """The exact path: a two-stage plan or a single scan (#59); None if neither applies."""
