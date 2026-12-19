@@ -11,6 +11,7 @@ from ragsql.engine import (
     ExplainStep,
     IngestResult,
     QueryResult,
+    ScoreDetail,
     VectorIndexResult,
 )
 from ragsql.parser import ParseError, parse
@@ -31,6 +32,7 @@ __all__ = [
     "ParseError",
     "PlanError",
     "QueryResult",
+    "ScoreDetail",
     "VectorIndexResult",
     "__version__",
     "build_plan",

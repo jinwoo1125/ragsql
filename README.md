@@ -392,6 +392,29 @@ Supported CLI & MCP flags:
 
 ---
 
+## Web UI (`ragsql ui`)
+
+A local page for tuning retrieval: run queries, compare two variants side by side, and read `EXPLAIN ANALYZE` as a pipeline. It uses only the standard library and one HTML file shipped in the package, so it needs no extra and works offline.
+
+```bash
+ragsql ui --db ./kb.duckdb          # opens http://127.0.0.1:8765/
+ragsql ui --demo                    # try it on the sample handbook from `ragsql demo`
+```
+
+- **Query:** results show source, score and content with the query's terms highlighted. Click a row for its score breakdown: vector score, BM25 score, fused retrieval score, and its rank before and after `RERANK`.
+- **EXPLAIN ANALYZE:** the plan steps with row counts and timings, the optimizer rules applied, the backend path and the backend SQL.
+- **Compare:** two queries side by side, with each row's rank change marked. Built-in examples include weighted vs RRF fusion, and with vs without `EXPAND WINDOW`.
+- **Sidebar:** collections with their metadata keys, examples, and a history kept in the browser.
+- **Safe by default:**
+  - It listens on 127.0.0.1 only, and API calls need a custom header and a localhost `Host`, so other web pages cannot drive it.
+  - It is read-only: `INGEST`, `DELETE`, `DROP` and vector index changes are refused unless you start it with `--allow-writes`. A plain `EXPLAIN` of them is allowed, because it only previews.
+- **Fresh runs:** each run clears the semantic cache first, so the full pipeline is always shown.
+- **Flags:** `--port` (default 8765, `0` for any free port) and `--no-browser`.
+
+The breakdown is also available from Python: `engine.execute(sql, debug=True)` fills `QueryResult.score_details`, one `ScoreDetail` per row. It runs extra component searches, so it is meant for inspection, not production queries. Without `debug`, results are unchanged and `score_details` is `None`.
+
+---
+
 ## `EXPLAIN ANALYZE` Example
 
 From `uv run ragsql -f examples/demo.sql` (timings vary per run):

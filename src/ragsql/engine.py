@@ -7,7 +7,7 @@ import os
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -53,11 +53,31 @@ class IngestResult:
 
 
 @dataclass(frozen=True)
+class ScoreDetail:
+    """Why one returned row ranked where it did (`Engine.execute(..., debug=True)`, #84).
+
+    Component scores are None when the search does not use them (e.g. no BM25 for
+    `SIMILAR TO`). `retrieval_rank`/`retrieval_score` are the first-stage (fused) rank and
+    score before `RERANK`; `final_rank`/`final_score` are what the query returned.
+    """
+
+    chunk_id: str
+    final_rank: int
+    final_score: float
+    retrieval_rank: int | None
+    retrieval_score: float | None
+    vector_score: float | None
+    bm25_score: float | None
+
+
+@dataclass(frozen=True)
 class QueryResult:
     columns: tuple[str, ...]
     rows: tuple[dict[str, Any], ...]
     cache_hit: bool = False
     rerank_skipped: bool = False  # the optimizer's adaptive rerank skipped the reranker
+    # Per-row score breakdown, in row order; only filled with execute(..., debug=True).
+    score_details: tuple[ScoreDetail, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +224,9 @@ class _SemanticCache:
         while len(self._entries) > self.max_size:
             self._entries.popitem(last=False)
 
+    def clear(self) -> None:
+        self._entries.clear()
+
     def invalidate_collection(self, collection: str) -> None:
         for key in [k for k, e in self._entries.items() if e.collection == collection]:
             del self._entries[key]
@@ -239,14 +262,78 @@ class Engine:
         # later INGESTs skip the probe, e.g. the folder watcher's one INGEST per file.
         self._probed: set[tuple[str, str | None]] = set()
 
-    def execute(self, sql: str, *, optimize: bool | None = None) -> ExecutionResult:
-        """Parse, plan, optimize, and execute a RAGSQL statement."""
+    def execute(
+        self, sql: str, *, optimize: bool | None = None, debug: bool = False
+    ) -> ExecutionResult:
+        """Parse, plan, optimize, and execute a RAGSQL statement.
+
+        `debug=True` fills `QueryResult.score_details` for a `SELECT` with a search
+        predicate: each row's vector, BM25 and first-stage (fused) score and its rank before
+        and after `RERANK`. It runs extra component searches, so it is for inspection, not
+        for production queries. Other statements ignore it.
+        """
         use_opt = self.optimize if optimize is None else optimize
         stmt = parse(sql)
         plan = build_plan(stmt, optimize=use_opt)
         if isinstance(plan, ExplainPlan):
             return self._execute_explain(plan, optimized=use_opt)
+        if debug and isinstance(plan, SelectPlan) and plan.search is not None:
+            result, hits = self._execute_select(plan, trace=None)
+            return replace(result, score_details=self._score_details(plan, hits))
         return self._execute_plan(plan, trace=None)
+
+    def _score_details(
+        self, plan: SelectPlan, hits: Sequence[SearchHit]
+    ) -> tuple[ScoreDetail, ...]:
+        """Re-run the search's components to explain each returned hit's rank (#84)."""
+        assert plan.search is not None
+        bare = replace(
+            plan,
+            rerank=None,
+            adaptive_rerank=False,
+            expand_window=None,
+            order_by=None,
+            use_semantic_cache=False,
+        )
+        _, first_stage = self._execute_select(bare, trace=None)
+        retrieval = {h.chunk_id: (rank, h.score) for rank, h in enumerate(first_stage, 1)}
+
+        def component(kind: str) -> dict[str, float]:
+            assert plan.search is not None
+            only = replace(
+                bare,
+                search=replace(plan.search, kind=kind, options={}),
+                vector_weight=None,
+                bm25_weight=None,
+                hybrid_fusion=None,
+                rrf_k=None,
+                candidate_limit=None,  # every filtered row: BM25 statistics need them all
+            )
+            _, scored = self._execute_select(only, trace=None)
+            return {h.chunk_id: h.score for h in scored}
+
+        kind = plan.search.kind
+        vector = component("similar") if kind in ("similar", "hybrid") else {}
+        bm25 = component("keyword") if kind in ("keyword", "hybrid") else {}
+        details = []
+        for rank, hit in enumerate(hits, 1):
+            first = retrieval.get(hit.chunk_id)
+            details.append(
+                ScoreDetail(
+                    chunk_id=hit.chunk_id,
+                    final_rank=rank,
+                    final_score=hit.score,
+                    retrieval_rank=first[0] if first else None,
+                    retrieval_score=first[1] if first else None,
+                    vector_score=vector.get(hit.chunk_id) if vector else None,
+                    bm25_score=bm25.get(hit.chunk_id) if bm25 else None,
+                )
+            )
+        return tuple(details)
+
+    def clear_semantic_cache(self) -> None:
+        """Forget every cached result, e.g. so a debugging run shows the full pipeline."""
+        self._cache.clear()
 
     def close(self) -> None:
         self.backend.close()

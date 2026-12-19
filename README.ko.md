@@ -391,6 +391,29 @@ claude mcp add ragsql -- uvx --from "ragsql[mcp,local]" ragsql mcp --watch . --d
 
 ---
 
+## 웹 UI (`ragsql ui`)
+
+검색 튜닝용 로컬 페이지입니다. 쿼리를 실행하고, 두 변형을 나란히 비교하고, `EXPLAIN ANALYZE`를 파이프라인으로 볼 수 있습니다. 표준 라이브러리와 패키지에 들어 있는 HTML 파일 하나만 쓰므로 extra 없이 오프라인으로 동작합니다.
+
+```bash
+ragsql ui --db ./kb.duckdb          # http://127.0.0.1:8765/ 을 엽니다
+ragsql ui --demo                    # `ragsql demo`의 샘플 문서로 바로 써 보기
+```
+
+- **쿼리:** 결과에 출처, 점수, 내용이 나오고 쿼리 단어가 강조됩니다. 행을 누르면 점수 분해가 펼쳐집니다(벡터 점수, BM25 점수, 결합된 검색 점수, `RERANK` 전후 순위).
+- **EXPLAIN ANALYZE:** 단계별 행 수와 시간, 적용된 옵티마이저 규칙, 백엔드 경로, 백엔드 SQL을 보여 줍니다.
+- **비교:** 두 쿼리를 나란히 놓고 행마다 순위 변화를 표시합니다. 내장 예시로 weighted 대 RRF 결합, `EXPAND WINDOW` 유무 비교가 있습니다.
+- **사이드바:** 컬렉션과 메타데이터 키, 예시, 브라우저에 저장되는 실행 기록을 보여 줍니다.
+- **기본값은 안전 모드입니다.**
+  - 127.0.0.1에서만 받습니다. API 호출에는 전용 헤더와 localhost `Host`가 필요하므로 다른 웹 페이지가 조작할 수 없습니다.
+  - 읽기 전용입니다. `INGEST`, `DELETE`, `DROP`, 벡터 인덱스 변경은 `--allow-writes`로 시작해야 실행됩니다. 이들의 `EXPLAIN`(ANALYZE 없이)은 미리 보기일 뿐이라 허용됩니다.
+- **항상 새로 실행:** 실행마다 시맨틱 캐시를 먼저 비우므로 언제나 전체 파이프라인이 보입니다.
+- **옵션:** `--port`(기본 8765, `0`은 빈 포트 아무거나)와 `--no-browser`.
+
+점수 분해는 Python에서도 쓸 수 있습니다. `engine.execute(sql, debug=True)`를 호출하면 `QueryResult.score_details`에 행마다 `ScoreDetail`이 하나씩 담깁니다. 구성 요소별 검색을 추가로 실행하므로 점검용이지, 운영 쿼리용은 아닙니다. `debug` 없이 실행하면 결과는 그대로이고 `score_details`는 `None`입니다.
+
+---
+
 ## `EXPLAIN ANALYZE` 예시
 
 `uv run ragsql -f examples/demo.sql` 실행 결과입니다(실행 시간은 매번 다릅니다).
