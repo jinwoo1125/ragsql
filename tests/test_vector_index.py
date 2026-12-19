@@ -386,11 +386,14 @@ def test_writes_redraw_the_selectivity_sample() -> None:
     assert str(backend.explain_path(plan)).startswith("exact (selectivity~0.000")
 
 
-@needs_vss
-def test_over_fetch_that_comes_up_short_reruns_exactly() -> None:
-    # Every row passes, but the filter keeps only rows far from the query: an unfiltered
-    # search over-fetching a few candidates finds none of them.
-    backend = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_max_candidates=10))
+def _far_filter_case(
+    fallback: str = "filtered",
+) -> tuple[DuckDBBackend, DuckDBBackend, SelectPlan, list[float], set[str]]:
+    """Every row passes, but the filter keeps only rows far from the query: an unfiltered
+    search over-fetching a few candidates finds none of them."""
+    backend = _bucket_backend(
+        cost_config=CostConfig(hnsw_overfetch_max_candidates=10, hnsw_overfetch_fallback=fallback)
+    )
     exact_backend = _bucket_backend()
     backend.set_vector_index("kb", True)
     q = list(_vectors(600, seed=5)[0])
@@ -398,9 +401,64 @@ def test_over_fetch_that_comes_up_short_reruns_exactly() -> None:
     where = "NOT chunk_id IN (" + ", ".join(f"'{c}'" for c in sorted(near)) + ")"
     plan = _similar(10, where=where)
     assert str(backend.explain_path(plan)).startswith("hnsw over-fetch")
+    return backend, exact_backend, plan, q, near
+
+
+def _count_filtered_searches(
+    monkeypatch: pytest.MonkeyPatch, limit: int | None = None
+) -> list[int]:
+    """Count filtered-HNSW searches; with `limit`, also cap how many rows they return."""
+    calls: list[int] = []
+    real = duckdb_backend._ann_sql
+
+    def spy(plan: SelectPlan, dim: int, with_filter: bool = True) -> tuple[str, list[object]]:
+        sql, params = real(plan, dim, with_filter=with_filter)
+        if with_filter:
+            calls.append(1)
+            if limit is not None:
+                sql = f"SELECT * FROM ({sql}) LIMIT {limit}"
+        return sql, params
+
+    monkeypatch.setattr(duckdb_backend, "_ann_sql", spy)
+    return calls
+
+
+@needs_vss
+def test_over_fetch_that_comes_up_short_reruns_with_filtered_hnsw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, exact_backend, plan, q, near = _far_filter_case()
+    calls = _count_filtered_searches(monkeypatch)
     hits = backend.query(plan, q)
+    assert len(calls) == 1  # one filtered-HNSW rerun, no exact rerun needed
+    ex = exact_backend.query(plan, q)
+    assert len(hits) == 10 and not {h.chunk_id for h in hits} & near
+    exact_score = {h.chunk_id: h.score for h in backend_exact_all(exact_backend, q)}
+    assert all(h.score == exact_score[h.chunk_id] for h in hits)  # exact scores
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+    assert len({h.chunk_id for h in hits} & {h.chunk_id for h in ex}) >= 9
+
+
+@needs_vss
+def test_the_exact_fallback_setting_keeps_the_v0_9_behaviour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, exact_backend, plan, q, near = _far_filter_case(fallback="exact")
+    calls = _count_filtered_searches(monkeypatch)
+    hits = backend.query(plan, q)
+    assert calls == []
     assert hits == exact_backend.query(plan, q) and len(hits) == 10
-    assert not {h.chunk_id for h in hits} & near
+
+
+@needs_vss
+def test_a_short_filtered_rerun_falls_back_to_exact_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, exact_backend, plan, q, near = _far_filter_case()
+    calls = _count_filtered_searches(monkeypatch, limit=3)  # the rerun finds only 3 rows
+    hits = backend.query(plan, q)
+    assert len(calls) == 1
+    assert hits == exact_backend.query(plan, q) and len(hits) == 10  # never short
 
 
 @needs_vss
@@ -543,6 +601,12 @@ def test_cost_config_rejects_bad_ef_search(bad: object) -> None:
 def test_cost_config_rejects_bad_selectivity_thresholds(field: str, bad: object) -> None:
     with pytest.raises(ValueError, match=field):
         CostConfig(**{field: bad})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", ["Filtered", "hnsw", "", None])
+def test_cost_config_rejects_a_bad_overfetch_fallback(bad: object) -> None:
+    with pytest.raises(ValueError, match="hnsw_overfetch_fallback"):
+        CostConfig(hnsw_overfetch_fallback=bad)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("bad", [0, -1, 1.5, True, "2000"])

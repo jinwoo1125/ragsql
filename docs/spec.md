@@ -212,7 +212,7 @@ DROP VECTOR INDEX ON <collection>;
   * **과다 추출(over-fetch)**: 추정 선택도가 `CostConfig.hnsw_overfetch_min_selectivity`(기본 0.05) 이상이면, 필터 없는 인덱스 검색으로 후보 `ceil(2k / 선택도)`개(최대 `hnsw_overfetch_max_candidates`, 기본 2000)를 뽑고 다시 점수를 매길 때 필터를 적용한다.
   * **필터 HNSW**: `hnsw_filtered_min_selectivity`(기본 0.02) 이상이면 인덱스 검색 안에서 필터를 함께 적용한다(#61).
   * **정확 검색**: 그보다 낮으면 인덱스를 쓰지 않는다.
-  * 어느 경로든 k개가 모자라면(필터에 맞는 행이 k개보다 적을 때 포함) 정확 검색으로 다시 실행하므로 결과가 모자라지 않는다. 임계값을 1보다 크게 주면 그 경로를 끈다.
+  * 과다 추출에서 필터를 통과한 후보가 k개보다 적으면 필터 HNSW로 다시 실행한다(#68, `hnsw_overfetch_fallback`, 기본 `"filtered"`; `"exact"`면 v0.9.0처럼 정확 검색으로 다시 실행). 어느 경로든 그래도 k개가 모자라면(필터에 맞는 행이 k개보다 적을 때 포함) 정확 검색으로 다시 실행하므로 결과가 모자라지 않는다. 임계값을 1보다 크게 주면 그 경로를 끈다.
 * `content`를 읽는 필터, postfilter, 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
 * 켜짐 여부는 컬렉션 레지스트리(파일)에 저장된다. 인덱스 자체는 메모리에만 있다. 파일에 쓰지 않는 것은 DuckDB의 HNSW 영속화가 실험 기능이기 때문이다. 파일을 다시 열면 그 컬렉션의 첫 검색 때 다시 만든다(5만 행 × 512차원 기준 약 1.4초).
 * `INGEST`/`DELETE`는 커밋 뒤 인덱스에도 반영된다. `DROP COLLECTION`은 인덱스 설정도 지운다. `DROP VECTOR INDEX` 뒤에는 결과가 정확 검색과 같다.
