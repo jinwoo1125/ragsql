@@ -1,6 +1,6 @@
 """Which files under a folder to index: `.gitignore` rules plus a default ignore list (#82).
 
-Shared by the folder watcher (`ragsql mcp --watch`) and, later, by `INGEST` itself (#83).
+Shared by the folder watcher (`ragsql mcp --watch`) and by `INGEST` / `INGEST ... SYNC` (#83).
 Matching follows git through `pathspec`: patterns are relative to the `.gitignore` that holds
 them, deeper files override shallower ones, `!pattern` re-includes, and nothing inside an
 ignored directory can be re-included (the walk never enters it).
@@ -64,12 +64,17 @@ class IgnoreRules:
         if directory not in self._specs:
             spec = None
             path = self.root / directory / ".gitignore"
-            if self.use_gitignore and path.is_file():
-                try:
-                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if self.use_gitignore:
+                try:  # is_file() itself raises inside a directory that cannot be searched
+                    lines = (
+                        path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if path.is_file()
+                        else None
+                    )
                 except OSError:
-                    lines = []
-                spec = pathspec.GitIgnoreSpec.from_lines(lines)
+                    lines = None
+                if lines is not None:
+                    spec = pathspec.GitIgnoreSpec.from_lines(lines)
             self._specs[directory] = spec
         return self._specs[directory]
 

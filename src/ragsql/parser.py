@@ -123,6 +123,9 @@ class _AstTransformer(Transformer[Token, Any]):
     def metadata_clause(self, items: list[Any]) -> tuple[str, dict[str, ScalarValue]]:
         return ("metadata", items[0])
 
+    def ingest_options(self, items: list[Any]) -> tuple[str, dict[str, ScalarValue]]:
+        return ("options", items[0])
+
     def sync_flag(self, _items: list[Any]) -> tuple[str, bool]:
         return ("sync", True)
 
@@ -133,6 +136,7 @@ class _AstTransformer(Transformer[Token, Any]):
         embed_model: str | None = None
         metadata: dict[str, ScalarValue] = {}
         sync = False
+        options: dict[str, ScalarValue] = {}
 
         for tag, value in items[2:]:
             if tag == "chunk":
@@ -143,6 +147,8 @@ class _AstTransformer(Transformer[Token, Any]):
                 metadata = value
             elif tag == "sync":
                 sync = value
+            elif tag == "options":
+                options = value
 
         return IngestStatement(
             source=source,
@@ -151,6 +157,7 @@ class _AstTransformer(Transformer[Token, Any]):
             embed_model=embed_model,
             metadata=metadata,
             sync=sync,
+            options=options,
         )
 
     # --- SELECT ---

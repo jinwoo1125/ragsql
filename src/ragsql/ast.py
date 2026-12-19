@@ -118,6 +118,7 @@ class IngestStatement:
     embed_model: str | None = None
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
     sync: bool = False  # SYNC: prune documents under the pattern whose files are gone
+    options: dict[str, ScalarValue] = field(default_factory=dict)  # WITH (...) (#83)
 
 
 @dataclass(frozen=True)

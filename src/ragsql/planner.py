@@ -52,6 +52,7 @@ class IngestPlan:
     embed_model: str | None = None
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
     sync: bool = False
+    respect_gitignore: bool = True  # WITH (respect_gitignore = false) reads ignored files (#83)
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,12 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         raise PlanError(f"CHUNK BY size must be > 0, got {size}")
     if not 0 <= overlap < size:
         raise PlanError(f"CHUNK BY overlap must satisfy 0 <= overlap < size, got {overlap}")
+    unknown = set(stmt.options) - {"respect_gitignore"}
+    if unknown:
+        raise PlanError(f"Unknown INGEST WITH option(s): {', '.join(sorted(unknown))}")
+    respect_gitignore = stmt.options.get("respect_gitignore", True)
+    if type(respect_gitignore) is not bool:
+        raise PlanError(f"respect_gitignore must be TRUE or FALSE, got {respect_gitignore!r}")
     return IngestPlan(
         source=stmt.source,
         collection=stmt.collection.lower(),
@@ -178,6 +185,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         embed_model=stmt.embed_model,
         metadata=dict(stmt.metadata),
         sync=stmt.sync,
+        respect_gitignore=respect_gitignore,
     )
 
 

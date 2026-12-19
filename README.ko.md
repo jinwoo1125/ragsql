@@ -60,7 +60,7 @@
 pip install ragsql
 # MCP 서버 포함:
 pip install "ragsql[mcp]"
-# PDF 적재 포함:
+# PDF 적재 포함 (선택 문서 파서를 모두 받으려면 "ragsql[docs]"):
 pip install "ragsql[pdf]"
 # 서버·API 키 없이 프로세스 안에서 임베딩:
 pip install "ragsql[local]"
@@ -173,7 +173,7 @@ CREATE VECTOR INDEX ON kb;
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
-| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
+| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서(와일드카드 패턴이면 이제 제외되는 문서도)만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
 | 다시 적재 | `INGEST` 재실행(`SYNC` 유무 무관) | 텍스트가 바뀐 청크만 다시 임베딩하고, 바뀌지 않은 청크는 저장된 임베딩을 재사용합니다. 재사용 전에 그중 하나를 다시 임베딩해 값이 같은지 확인합니다. `--provider local`로 파일 77개(청크 1,967개)를 다시 적재하면, 바뀐 것이 없을 때 0.54초, 절반을 고쳤을 때 1.38초가 걸렸습니다. 전체를 다시 임베딩하면 34초입니다(`benchmarks/run_incremental.py`). |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -278,8 +278,17 @@ engine = Engine(reranker=MyReranker())
 | `.md`, `.txt`, 그 밖의 UTF-8 텍스트 | 슬라이딩 윈도우 청크(문단·공백 경계 우선) |
 | `.html`, `.htm` | 화면에 보이는 텍스트만(`<script>`, `<style>`, `<head>` 제외), 블록 요소마다 한 줄 |
 | `.jsonl` | 한 줄이 레코드 하나: `"text"` 또는 `"content"` 문자열, 없으면 JSON 전체. 레코드마다 따로 청크를 나누므로 한 청크에 두 레코드가 섞이지 않음 |
-| `.pdf` | 페이지별 텍스트. `pip install "ragsql[pdf]"` 필요 |
-| 소스코드(`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp` 등) | 최상위 블록(함수·클래스)을 통째로 `size`까지 묶음. `size`보다 긴 블록은 슬라이딩 윈도우로 분할 |
+| `.pdf` | 페이지별 텍스트. `pip install "ragsql[pdf]"`(또는 `ragsql[docs]`) 필요. 메타데이터: `page`(청크가 시작하는 페이지) |
+| `.docx` | 문단과 표의 텍스트. 제목(heading)에서 구역을 나눔. 메타데이터: `heading` |
+| `.pptx` | 슬라이드별 텍스트를 발표 순서대로 읽고 슬라이드마다 청크를 나눔. 메타데이터: `slide` |
+| `.xlsx` | 시트마다 셀을 탭으로 이은 행들로 읽고 시트마다 청크를 나눔. 메타데이터: `sheet` |
+| 소스코드(`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp` 등) | 최상위 블록(함수·클래스)을 통째로 `size`까지 묶음. 더 긴 블록은 주요 언어에서 안쪽 정의(메서드)에서 나누고, 그래도 길면 슬라이딩 윈도우로 분할. 메타데이터: `language`, `symbol`(청크의 첫 정의, 없으면 이어지는 정의) |
+
+DOCX·PPTX·XLSX는 XML을 담은 zip 파일이라 표준 라이브러리만으로 읽으며, extra가 필요 없습니다. 로더 메타데이터도 다른 키처럼 필터에 쓸 수 있고(`WHERE slide = 3`, `WHERE language = 'go'`), 같은 키를 `WITH METADATA`로 주면 그 값이 우선합니다.
+
+**제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있고, `INGEST ... SYNC`는 이제 제외되는 문서도 정리합니다.
+
+**읽을 수 없는 파일.** UTF-8이 아니거나, 손상된 PDF·Office 파일이거나, extra가 없거나, 크기 제한을 넘는 파일은 이유와 함께 건너뛰었다고 보고하고 나머지 파일은 적재합니다. 맞은 파일이 모두 실패하면 첫 오류로 문장이 실패합니다.
 
 ### 파일 접근 정책
 
@@ -313,7 +322,7 @@ uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --
 
 - **시작할 때** 폴더 아래 색인할 수 있는 파일을 모두 `files` 컬렉션(`--collection`으로 변경)에 적재합니다. 서버가 꺼져 있는 동안 지워진 파일은 정리합니다. `--db`를 쓰면 재시작 때 바뀐 청크만 다시 임베딩하므로(#79) 빠릅니다.
 - **실행 중에는** 폴더를 1초마다 훑습니다(`--poll-interval`). 새로 생기거나 고친 파일은 변경이 멈춘 뒤 다시 적재하고, 지우거나 이름을 바꾼 파일도 반영합니다. 그래서 편집 내용은 약 2초 안에 검색됩니다. 첫 동기화는 백그라운드에서 진행되므로 도구는 처음부터 응답합니다.
-- **색인 대상:** 텍스트와 코드(`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `pdf` extra가 있으면 `.pdf`, 주요 소스 파일)입니다. `.gitignore`를 따르고, 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, `.obsidian`, lock 파일, `.duckdb` 파일)은 건너뜁니다.
+- **색인 대상:** 텍스트와 코드(`.md`, `.txt`, `.rst`, `.html`, `.jsonl`, `pdf` extra가 있으면 `.pdf`, `.docx`/`.pptx`/`.xlsx`, 주요 소스 파일)입니다. `.gitignore`를 따르고, 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, `.obsidian`, lock 파일, `.duckdb` 파일)은 건너뜁니다.
 - **오류:** 읽을 수 없는 파일은 stderr에 한 번 알리고, 파일이 바뀔 때까지 건너뜁니다. 감시는 계속됩니다.
 - **임베딩**은 평소처럼 `--provider`로 고릅니다. `local`은 서버 없이 의미 검색을 하고, 기본값 `mock`은 단어만 맞추므로 시작할 때 그렇다고 알려 줍니다.
 - `--watch`를 쓰면 `execute`의 `INGEST` 경로는 감시하는 폴더를 기준으로 해석되고, `search`의 기본 컬렉션은 그 폴더의 컬렉션입니다.

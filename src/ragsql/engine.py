@@ -14,7 +14,7 @@ from typing import Any, TypeAlias
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
-from ragsql.chunker import is_in_root_document, load_documents, matched_doc_ids
+from ragsql.chunker import ignore_rules_for, is_in_root_document, load_report, matched_doc_ids
 from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
 from ragsql.planner import (
@@ -50,6 +50,9 @@ class IngestResult:
     embed_model: str
     documents_pruned: int = 0  # INGEST ... SYNC: documents whose files were deleted
     chunks_reused: int = 0  # chunks whose stored embedding was reused, not re-embedded (#79)
+    # (source, reason) of matched files that could not be read; the others were ingested (#83)
+    files_skipped: tuple[tuple[str, str], ...] = ()
+    files_ignored: int = 0  # matched files left out by .gitignore / the default ignore list
 
 
 @dataclass(frozen=True)
@@ -430,19 +433,26 @@ class Engine:
         trace: list[ExplainStep] | None,
     ) -> IngestResult:
         t0 = time.perf_counter()
-        doc_ids, text_chunks = load_documents(
+        report = load_report(
             plan.source,
             size=plan.chunk_size,
             overlap=plan.chunk_overlap,
             base_dir=self.base_dir,
             allow_outside_root=self.allow_outside_root,
+            respect_gitignore=plan.respect_gitignore,
         )
+        doc_ids, text_chunks = report.doc_ids, report.chunks
         if trace is not None:
+            left_out = ""
+            if report.ignored:
+                left_out += f", ignored={report.ignored}"
+            if report.skipped:
+                left_out += f", skipped={len(report.skipped)}"
             trace.append(
                 ExplainStep(
                     name="LoadAndChunk",
                     detail=f"source={plan.source!r}, size={plan.chunk_size}, "
-                    f"overlap={plan.chunk_overlap}",
+                    f"overlap={plan.chunk_overlap}{left_out}",
                     duration_ms=_elapsed_ms(t0),
                     input_count=len(doc_ids),
                     output_count=len(text_chunks),
@@ -493,7 +503,7 @@ class Engine:
                 source=chunk.source,
                 content=chunk.content,
                 embedding=vec,
-                metadata=dict(plan.metadata),
+                metadata={**chunk.metadata, **plan.metadata},  # WITH METADATA wins
                 chunk_index=chunk.index,
             )
             for chunk, vec in zip(text_chunks, vectors, strict=True)
@@ -529,6 +539,8 @@ class Engine:
             embed_model=embed_model,
             documents_pruned=len(pruned),
             chunks_reused=reused,
+            files_skipped=tuple(report.skipped),
+            files_ignored=report.ignored,
         )
 
     def _embed_chunks(
@@ -572,7 +584,8 @@ class Engine:
         return [vectors[t] for t in texts], reused, len(fresh)
 
     def _sync_targets(self, plan: IngestPlan, found: set[str]) -> list[tuple[str, str]]:
-        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone.
+        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone,
+        or are now ignored by `.gitignore` / the default ignore list (#83).
 
         Only documents ingested from inside the root qualify: outside-root ones keep just a
         file name, which cannot be matched against a root-relative pattern reliably.
@@ -587,13 +600,17 @@ class Engine:
         pattern = relative_pattern(plan.source, root)
         if pattern is None:
             return []
+        rules = ignore_rules_for(plan.source, root, plan.respect_gitignore)
         return [
             (doc_id, source)
             for doc_id, source in list_documents(plan.collection)
             if doc_id not in found
             and source_matches(pattern, source)
             and is_in_root_document(doc_id, source)
-            and _confirmed_deleted(root, source)
+            and (
+                _confirmed_deleted(root, source)
+                or (rules is not None and rules.is_path_ignored(source))
+            )
         ]
 
     def _execute_select(
@@ -924,6 +941,7 @@ class Engine:
                     inner.source,
                     base_dir=self.base_dir,
                     allow_outside_root=self.allow_outside_root,
+                    respect_gitignore=inner.respect_gitignore,
                 )
                 pruned = self._sync_targets(inner, set(found))
                 planned_steps = [
