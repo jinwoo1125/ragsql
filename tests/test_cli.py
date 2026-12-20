@@ -4,8 +4,18 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from ragsql import __version__
 from ragsql.backends import DuckDBBackend
 from ragsql.cli import main, split_complete_statements, split_statements
+
+
+@pytest.mark.parametrize("flag", ["-V", "--version"])
+def test_cli_reports_version(flag: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main([flag])
+
+    assert exit_info.value.code == 0
+    assert capsys.readouterr() == (f"ragsql {__version__}\n", "")
 
 
 def test_split_statements_ignores_semicolon_inside_quotes() -> None:
