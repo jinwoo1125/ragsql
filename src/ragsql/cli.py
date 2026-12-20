@@ -359,7 +359,12 @@ def _serve_watched(engine: Engine, args: argparse.Namespace, build_server: Any, 
     )
     watcher.start()  # the first sync runs in the background; the tools work meanwhile
     try:
-        build_server(engine, default_collection=args.collection, lock=lock).run("stdio")
+        build_server(
+            engine,
+            default_collection=args.collection,
+            lock=lock,
+            read_only=args.read_only,
+        ).run("stdio")
     finally:
         watcher.stop()
     return 0
@@ -478,6 +483,11 @@ def main(
         help="With 'ui': allow INGEST, DELETE, DROP and vector index changes (off by default).",
     )
     parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="With 'mcp': block INGEST, DELETE, DROP and vector index changes in execute().",
+    )
+    parser.add_argument(
         "--no-browser", action="store_true", help="With 'ui': do not open a browser."
     )
     parser.add_argument(
@@ -506,6 +516,8 @@ def main(
         parser.error(f"{args.mode} takes no -c/--command or -f/--file")
     if args.mode != "ui" and (args.allow_writes or args.no_browser or args.demo):
         parser.error("--allow-writes, --no-browser and --demo need the 'ui' mode")
+    if args.read_only and args.mode != "mcp":
+        parser.error("--read-only needs the 'mcp' mode")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     if args.watch is not None:
@@ -573,7 +585,7 @@ def main(
                 )
                 return 1
             if args.watch is None:
-                build_server(engine).run("stdio")
+                build_server(engine, read_only=args.read_only).run("stdio")
                 return 0
             return _serve_watched(engine, args, build_server, err_stream)
         if args.command is not None:

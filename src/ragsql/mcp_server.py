@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import glob
 import json
+import math
+import os
 import re
 import threading
+from decimal import Decimal
+from pathlib import Path
 from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -12,6 +17,16 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ragsql.cli import EXPECTED_ERRORS, format_result
 from ragsql.engine import CollectionsResult, Engine, QueryResult
+from ragsql.ignore import IgnoreRules
+from ragsql.parser import parse, quote_sql_string
+from ragsql.planner import (
+    DeletePlan,
+    DropCollectionPlan,
+    ExplainPlan,
+    IngestPlan,
+    VectorIndexPlan,
+    build_plan,
+)
 
 EXECUTE_DESCRIPTION = """\
 Execute one RAGSQL statement against the local RAG knowledge base and return the result as text.
@@ -78,13 +93,27 @@ LIST_DESCRIPTION = 'List the collections in the knowledge base as JSON: [{"colle
 
 _MODES = {"hybrid": "HYBRID MATCH", "vector": "SIMILAR TO", "keyword": "KEYWORD MATCH"}
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_WRITE_PLANS = (IngestPlan, DeletePlan, DropCollectionPlan, VectorIndexPlan)
+
+
+def _format_float_literal(value: float) -> str:
+    if not math.isfinite(value):
+        raise ToolError(f"filter float values must be finite, got {value!r}")
+    text = format(Decimal(str(value)), "f")
+    if "." not in text:
+        text += ".0"
+    elif text.endswith("."):
+        text += "0"
+    return text
 
 
 def _literal(value: object) -> str:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ToolError(f"filter values must be strings or numbers, got {value!r}")
     if isinstance(value, str):
-        return "'" + value.replace("'", "''") + "'"
+        return quote_sql_string(value)
+    if isinstance(value, float):
+        return _format_float_literal(value)
     return repr(value)
 
 
@@ -100,10 +129,10 @@ def search_sql(
     """The RAGSQL `SELECT` the `search` tool runs (tests compare against it)."""
     if mode not in _MODES:
         raise ToolError(f"mode must be one of {sorted(_MODES)}, got {mode!r}")
-    if not 1 <= k <= 100:
-        raise ToolError(f"k must be between 1 and 100, got {k}")
-    if not 0 <= window <= 10:
-        raise ToolError(f"window must be between 0 and 10, got {window}")
+    if type(k) is not int or not 1 <= k <= 100:
+        raise ToolError(f"k must be an integer between 1 and 100, got {k!r}")
+    if type(window) is not int or not 0 <= window <= 10:
+        raise ToolError(f"window must be an integer between 0 and 10, got {window!r}")
     if not _KEY.match(collection):
         raise ToolError(f"invalid collection name {collection!r}")
     where = []
@@ -119,11 +148,42 @@ def search_sql(
     return sql + (f" EXPAND WINDOW {window}" if window else "")
 
 
+def _check_mcp_policy(engine: Engine, sql: str, *, read_only: bool) -> None:
+    """Enforce read-only mode and ignore rules on MCP `execute` statements."""
+    plan = build_plan(parse(sql), optimize=engine.optimize)
+    is_write = (
+        (plan.analyze and isinstance(plan.plan, _WRITE_PLANS))
+        if isinstance(plan, ExplainPlan)
+        else isinstance(plan, _WRITE_PLANS)
+    )
+    if read_only and is_write:
+        raise ToolError(
+            "this MCP server is read-only; restart without --read-only to run write statements"
+        )
+    inner = plan.plan if isinstance(plan, ExplainPlan) else plan
+    if isinstance(inner, IngestPlan) and (not isinstance(plan, ExplainPlan) or plan.analyze):
+        if not inner.respect_gitignore:
+            raise ToolError("respect_gitignore = false is not allowed over MCP")
+        if not glob.has_magic(inner.source):
+            root = (engine.base_dir or Path.cwd()).resolve()
+            raw = inner.source if Path(inner.source).is_absolute() else str(root / inner.source)
+            rules = IgnoreRules(root)
+            for candidate in (Path(os.path.normpath(raw)), Path(raw).resolve()):
+                if candidate.is_relative_to(root):
+                    rel = candidate.relative_to(root).as_posix()
+                    if rel != "." and rules.is_path_ignored(rel):
+                        raise ToolError(
+                            f"Path {inner.source!r} is ignored by .gitignore or the default "
+                            "ignore list and cannot be ingested over MCP"
+                        )
+
+
 def build_server(
     engine: Engine,
     *,
     default_collection: str | None = None,
     lock: threading.Lock | None = None,
+    read_only: bool = False,
 ) -> MCPServer:
     """Create the MCP server: `search`, `list_collections` and the general `execute` tool.
 
@@ -175,6 +235,10 @@ def build_server(
 
     @server.tool(description=EXECUTE_DESCRIPTION)
     def execute(sql: str) -> str:
+        try:
+            _check_mcp_policy(engine, sql, read_only=read_only)
+        except EXPECTED_ERRORS as exc:
+            raise ToolError(str(exc)) from exc
         return format_result(run(sql), truncate=False)
 
     return server

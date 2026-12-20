@@ -20,6 +20,7 @@ from ragsql.chunker import CODE_SUFFIXES
 from ragsql.engine import Engine
 from ragsql.ignore import IgnoreRules
 from ragsql.office import OFFICE_SUFFIXES
+from ragsql.parser import quote_sql_string
 
 # Text formats the loaders read; anything else (images, archives, binaries) is skipped.
 WATCH_SUFFIXES = frozenset(
@@ -32,7 +33,7 @@ Snapshot = dict[str, tuple[int, int]]  # posix path relative to root -> (mtime_n
 
 
 def _quote(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
+    return quote_sql_string(text)
 
 
 class FolderWatcher:

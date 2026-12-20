@@ -264,6 +264,59 @@ def test_ui_argument_guards(
     assert message in capsys.readouterr().err
 
 
+def test_server_content_length_and_header_guards(engine: Engine) -> None:
+    import io
+
+    from ragsql.ui import MAX_BODY_BYTES
+
+    server = make_server(UIApp(engine), port=0)
+    _, port = server.server_address[:2]
+    try:
+
+        def send_raw(method: str, path: str, headers: dict[str, str]) -> bytes:
+            raw_headers = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            req = f"{method} {path} HTTP/1.1\r\n{raw_headers}\r\n".encode("ascii")
+            out = io.BytesIO()
+            handler = server.RequestHandlerClass.__new__(server.RequestHandlerClass)
+            handler.server = server
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.rfile = io.BytesIO(req)
+            handler.wfile = out
+            handler.handle_one_request()
+            return out.getvalue()
+
+        # Missing CSRF header is rejected before reading Content-Length.
+        no_hdr = send_raw(
+            "POST",
+            "/api/run",
+            {"Host": f"127.0.0.1:{port}", "Content-Length": str(MAX_BODY_BYTES + 100)},
+        )
+        assert no_hdr.startswith(b"HTTP/1.0 403 ")
+
+        # Negative and non-integer Content-Length return 400.
+        for bad_len in ("-1", "abc"):
+            resp = send_raw(
+                "POST",
+                "/api/run",
+                {"Host": f"127.0.0.1:{port}", API_HEADER: "1", "Content-Length": bad_len},
+            )
+            assert resp.startswith(b"HTTP/1.0 400 ")
+
+        # Oversized Content-Length returns 413 without allocating the body.
+        too_big = send_raw(
+            "POST",
+            "/api/run",
+            {
+                "Host": f"127.0.0.1:{port}",
+                API_HEADER: "1",
+                "Content-Length": str(MAX_BODY_BYTES + 1),
+            },
+        )
+        assert too_big.startswith(b"HTTP/1.0 413 ")
+    finally:
+        server.server_close()
+
+
 def test_a_busy_port_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
     blocker = make_server(UIApp(Engine()), port=0)
     try:

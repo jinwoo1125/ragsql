@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -12,6 +13,44 @@ from urllib.parse import urlparse
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_MAX_ERROR_BYTES = 4096
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, host, port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin and scheme-downgrade redirects so bearer tokens never leak."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        _ = (fp, code, msg, headers)
+        old_scheme, old_host, old_port = _origin(req.full_url)
+        new_scheme, new_host, new_port = _origin(newurl)
+        if (
+            new_scheme not in ("http", "https")
+            or (old_scheme == "https" and new_scheme != "https")
+            or (old_host, old_port, old_scheme) != (new_host, new_port, new_scheme)
+        ):
+            raise RuntimeError(f"Refusing cross-origin redirect from {req.full_url} to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
 
 
 def _post_json(
@@ -27,11 +66,14 @@ def _post_json(
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         # The body carries the API's reason (e.g. unknown model); HTTPError's message drops it.
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        try:
+            detail = exc.read(_MAX_ERROR_BYTES).decode("utf-8", errors="replace")[:500]
+        finally:
+            exc.close()
         raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
 
 
@@ -89,9 +131,10 @@ class OpenAICompatEmbeddingProvider:
         _ensure_auth(self.base_url, self._api_key)
         vectors: list[tuple[float, ...]] = []
         for start in range(0, len(texts), batch_size):
+            batch = list(texts[start : start + batch_size])
             body = {
                 "model": model or self.default_model,
-                "input": list(texts[start : start + batch_size]),
+                "input": batch,
             }
             resp = _post_json(
                 f"{self.base_url}/embeddings",
@@ -99,8 +142,41 @@ class OpenAICompatEmbeddingProvider:
                 api_key=self._api_key,
                 timeout=self.timeout,
             )
-            items = sorted(resp["data"], key=lambda item: item["index"])
-            vectors.extend(tuple(float(v) for v in item["embedding"]) for item in items)
+            data = resp.get("data") if isinstance(resp, dict) else None
+            if not isinstance(data, list) or len(data) != len(batch):
+                got = len(data) if isinstance(data, list) else type(data).__name__
+                raise RuntimeError(
+                    f"Embedding response from {self.base_url} returned {got} item(s) "
+                    f"for batch of {len(batch)}"
+                )
+            by_index: dict[int, tuple[float, ...]] = {}
+            for item in data:
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"Embedding response item from {self.base_url} is invalid")
+                idx = item.get("index")
+                raw_vec = item.get("embedding")
+                if type(idx) is not int or not 0 <= idx < len(batch) or idx in by_index:
+                    raise RuntimeError(
+                        f"Embedding response from {self.base_url} has invalid index {idx!r}"
+                    )
+                if not isinstance(raw_vec, list) or not raw_vec:
+                    raise RuntimeError(
+                        f"Embedding response from {self.base_url} has invalid embedding vector"
+                    )
+                vec: list[float] = []
+                for v in raw_vec:
+                    if isinstance(v, bool) or not isinstance(v, int | float):
+                        raise RuntimeError(
+                            f"Embedding response from {self.base_url} has non-numeric value {v!r}"
+                        )
+                    fv = float(v)
+                    if not math.isfinite(fv):
+                        raise RuntimeError(
+                            f"Embedding response from {self.base_url} has non-finite value {fv!r}"
+                        )
+                    vec.append(fv)
+                by_index[idx] = tuple(vec)
+            vectors.extend(by_index[i] for i in range(len(batch)))
         return vectors
 
 
@@ -209,11 +285,27 @@ class HTTPRerankerProvider:
             api_key=self._api_key,
             timeout=self.timeout,
         )
+        results = resp.get("results") if isinstance(resp, dict) else None
+        if not isinstance(results, list):
+            raise RuntimeError(f"Rerank response from {self.base_url} has no results list")
         ranked: list[tuple[int, float]] = []
-        for item in resp["results"]:
-            idx = int(item["index"])
-            if not 0 <= idx < len(documents):
-                raise ValueError(f"Rerank API returned out-of-range document index {idx}")
-            ranked.append((idx, float(item["relevance_score"])))
+        seen: set[int] = set()
+        for item in results:
+            if not isinstance(item, dict):
+                raise RuntimeError(f"Rerank response item from {self.base_url} is invalid")
+            idx = item.get("index")
+            if type(idx) is not int or not 0 <= idx < len(documents):
+                raise ValueError(f"Rerank API returned out-of-range document index {idx!r}")
+            if idx in seen:
+                raise ValueError(f"Rerank API returned duplicate document index {idx}")
+            raw_score = item.get("relevance_score")
+            if (
+                isinstance(raw_score, bool)
+                or not isinstance(raw_score, int | float)
+                or not math.isfinite(float(raw_score))
+            ):
+                raise RuntimeError(f"Rerank API returned invalid relevance_score {raw_score!r}")
+            seen.add(idx)
+            ranked.append((idx, float(raw_score)))
         ranked.sort(key=lambda pair: (-pair[1], pair[0]))
         return ranked[:top_k]
