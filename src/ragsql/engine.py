@@ -264,6 +264,7 @@ class Engine:
         # (collection, model) whose stored vectors this engine's embedder reproduced (#79):
         # later INGESTs skip the probe, e.g. the folder watcher's one INGEST per file.
         self._probed: set[tuple[str, str | None]] = set()
+        self._last_debug_ms: float = 0.0
 
     def execute(
         self, sql: str, *, optimize: bool | None = None, debug: bool = False
@@ -276,17 +277,27 @@ class Engine:
         for production queries. Other statements ignore it.
         """
         use_opt = self.optimize if optimize is None else optimize
+        self._last_debug_ms = 0.0
         stmt = parse(sql)
         plan = build_plan(stmt, optimize=use_opt)
         if isinstance(plan, ExplainPlan):
-            return self._execute_explain(plan, optimized=use_opt)
+            return self._execute_explain(plan, optimized=use_opt, debug=debug)
         if debug and isinstance(plan, SelectPlan) and plan.search is not None:
-            result, hits = self._execute_select(plan, trace=None)
-            return replace(result, score_details=self._score_details(plan, hits))
+            result, hits, query_embedding = self._execute_select(
+                plan, trace=None, bypass_cache=True
+            )
+            t_dbg = time.perf_counter()
+            details = self._score_details(plan, hits, query_embedding=query_embedding)
+            self._last_debug_ms = (time.perf_counter() - t_dbg) * 1000.0
+            return replace(result, score_details=details)
         return self._execute_plan(plan, trace=None)
 
     def _score_details(
-        self, plan: SelectPlan, hits: Sequence[SearchHit]
+        self,
+        plan: SelectPlan,
+        hits: Sequence[SearchHit],
+        *,
+        query_embedding: tuple[float, ...] | None = None,
     ) -> tuple[ScoreDetail, ...]:
         """Re-run the search's components to explain each returned hit's rank (#84)."""
         assert plan.search is not None
@@ -298,7 +309,9 @@ class Engine:
             order_by=None,
             use_semantic_cache=False,
         )
-        _, first_stage = self._execute_select(bare, trace=None)
+        _, first_stage, reused_emb = self._execute_select(
+            bare, trace=None, query_embedding=query_embedding
+        )
         retrieval = {h.chunk_id: (rank, h.score) for rank, h in enumerate(first_stage, 1)}
 
         def component(kind: str) -> dict[str, float]:
@@ -312,7 +325,11 @@ class Engine:
                 rrf_k=None,
                 candidate_limit=None,  # every filtered row: BM25 statistics need them all
             )
-            _, scored = self._execute_select(only, trace=None)
+            _, scored, _ = self._execute_select(
+                only,
+                trace=None,
+                query_embedding=reused_emb if kind == "similar" else None,
+            )
             return {h.chunk_id: h.score for h in scored}
 
         kind = plan.search.kind
@@ -418,7 +435,7 @@ class Engine:
             return self._execute_ingest(plan, trace=trace)
 
         if isinstance(plan, SelectPlan):
-            result, _ = self._execute_select(plan, trace=trace)
+            result, _, _ = self._execute_select(plan, trace=trace)
             return result
 
         if isinstance(plan, AskPlan):
@@ -617,15 +634,26 @@ class Engine:
             and _confirmed_deleted(root, source)
         ]
 
+    def _check_collection_exists(self, collection: str) -> None:
+        """Fail fast before paying for query embedding if the backend knows it is missing."""
+        has_col = getattr(self.backend, "has_collection", None)
+        if has_col is not None and not has_col(collection):
+            raise KeyError(f"Collection '{collection}' does not exist")
+
     def _execute_select(
         self,
         plan: SelectPlan,
         *,
         trace: list[ExplainStep] | None,
-    ) -> tuple[QueryResult, list[SearchHit]]:
+        bypass_cache: bool = False,
+        query_embedding: tuple[float, ...] | None = None,
+    ) -> tuple[QueryResult, list[SearchHit], tuple[float, ...] | None]:
         needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
         uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
-        query_embedding: tuple[float, ...] | None = None
+        use_cache = plan.use_semantic_cache and not bypass_cache
+
+        if needs_embedding:
+            self._check_collection_exists(plan.collection)
 
         def _embed_query() -> tuple[float, ...]:
             assert plan.search is not None
@@ -646,14 +674,14 @@ class Engine:
                 )
             return vec
 
-        if uses_vec_cache:
+        if uses_vec_cache and query_embedding is None:
             query_embedding = _embed_query()
 
         scope_key = _select_cache_scope(plan)
         # Only SIMILAR TO matches by embedding similarity. KEYWORD/HYBRID scopes hold the
         # normalized query and are looked up with embedding=None before embedding the query.
         cache_embedding = query_embedding if uses_vec_cache else None
-        if plan.use_semantic_cache:
+        if use_cache:
             t_cache = time.perf_counter()
             cached = self._cache.lookup(scope_key, cache_embedding)
             if cached is not None:
@@ -675,6 +703,7 @@ class Engine:
                         rerank_skipped=cached_result.rerank_skipped,
                     ),
                     list(cached_hits),
+                    query_embedding,
                 )
             if trace is not None:
                 trace.append(
@@ -756,9 +785,9 @@ class Engine:
             cache_hit=False,
             rerank_skipped=rerank_skipped,
         )
-        if plan.use_semantic_cache:
+        if use_cache:
             self._cache.put(plan.collection, scope_key, cache_embedding, (result, list(hits)))
-        return result, hits
+        return result, hits, query_embedding
 
     def _apply_rerank(
         self,
@@ -849,6 +878,7 @@ class Engine:
         ask_scope = _ask_cache_scope(plan)
 
         if plan.use_semantic_cache:
+            self._check_collection_exists(plan.context.collection)
             t_emb = time.perf_counter()
             ask_embedding = self.embedder.embed(
                 [plan.question],
@@ -880,7 +910,17 @@ class Engine:
                     )
                 )
 
-        _, context_hits = self._execute_select(plan.context, trace=trace)
+        reuse_emb = (
+            ask_embedding
+            if ask_embedding is not None
+            and plan.context.search is not None
+            and plan.context.search.kind in ("similar", "hybrid")
+            and plan.context.search.query == plan.question
+            else None
+        )
+        _, context_hits, _ = self._execute_select(
+            plan.context, trace=trace, query_embedding=reuse_emb
+        )
 
         t_llm = time.perf_counter()
         answer = self.llm.generate(
@@ -917,7 +957,9 @@ class Engine:
             self._cache.put(plan.context.collection, ask_scope, ask_embedding, result)
         return result
 
-    def _execute_explain(self, plan: ExplainPlan, *, optimized: bool) -> ExplainResult:
+    def _execute_explain(
+        self, plan: ExplainPlan, *, optimized: bool, debug: bool = False
+    ) -> ExplainResult:
         inner = plan.plan
         applied_rules: tuple[str, ...] = ()
         backend_sql: str | None = None
@@ -969,8 +1011,18 @@ class Engine:
 
         trace: list[ExplainStep] = []
         t_start = time.perf_counter()
-        exec_result = self._execute_plan(inner, trace=trace)
-        total_ms = _elapsed_ms(t_start)
+        if debug and isinstance(inner, SelectPlan) and inner.search is not None:
+            result, hits, query_embedding = self._execute_select(
+                inner, trace=trace, bypass_cache=True
+            )
+            total_ms = _elapsed_ms(t_start)
+            t_dbg = time.perf_counter()
+            details = self._score_details(inner, hits, query_embedding=query_embedding)
+            self._last_debug_ms = (time.perf_counter() - t_dbg) * 1000.0
+            exec_result: ExecutableResult = replace(result, score_details=details)
+        else:
+            exec_result = self._execute_plan(inner, trace=trace)
+            total_ms = _elapsed_ms(t_start)
         return ExplainResult(
             analyze=True,
             optimized=optimized,

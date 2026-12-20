@@ -544,3 +544,54 @@ def test_embed_dim_persisted_and_validated_across_providers(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="embedding dimension 64.*dimension 128"):
         eng128.execute("INGEST FROM 'sample_docs/hr_leave.md' INTO docs;")
     eng128.close()
+
+
+@pytest.fixture
+def counted_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _create_sample_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM 'sample_docs/*.md' INTO docs")
+    calls = []
+    embed = engine.embedder.embed
+
+    def record(texts, *, model=None):
+        calls.append(texts)
+        return embed(texts, model=model)
+
+    monkeypatch.setattr(engine.embedder, "embed", record)
+    yield engine, calls
+    engine.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "EXPLAIN ANALYZE "])
+def test_debug_bypasses_cache_and_reuses_embedding(counted_engine, prefix: str) -> None:
+    engine, calls = counted_engine
+    sql = "SELECT content FROM docs WHERE content SIMILAR TO '연차' LIMIT 2"
+    engine.execute(sql)
+    assert engine.execute(sql).cache_hit
+    calls.clear()
+    result = engine.execute(prefix + sql, debug=True)
+    if isinstance(result, ExplainResult):
+        result = result.result
+    assert isinstance(result, QueryResult)
+    assert result.score_details
+    assert not result.cache_hit
+    assert calls == [["연차"]]
+
+
+@pytest.mark.parametrize("ask", [False, True])
+def test_missing_collection_does_not_embed(counted_engine, ask: bool) -> None:
+    engine, calls = counted_engine
+    sql = "SELECT * FROM missing WHERE content SIMILAR TO '연차' LIMIT 2"
+    with pytest.raises(KeyError, match="missing"):
+        engine.execute(f"ASK '연차' WITH CONTEXT ({sql})" if ask else sql)
+    assert not calls
+
+
+def test_ask_reuses_same_context_embedding(counted_engine) -> None:
+    engine, calls = counted_engine
+    result = engine.execute(
+        "ASK '연차' WITH CONTEXT (SELECT * FROM docs WHERE content SIMILAR TO '연차' LIMIT 2)"
+    )
+    assert isinstance(result, AskResult)
+    assert calls == [["연차"]]

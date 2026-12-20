@@ -10,9 +10,10 @@ rest, and #79 re-embeds only changed chunks); deleted ones are removed with `DEL
 from __future__ import annotations
 
 import glob
+import re
 import threading
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TextIO
 
@@ -21,6 +22,8 @@ from ragsql.engine import Engine
 from ragsql.ignore import IgnoreRules
 from ragsql.office import OFFICE_SUFFIXES
 from ragsql.parser import quote_sql_string
+
+_COLLECTION_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Text formats the loaders read; anything else (images, archives, binaries) is skipped.
 WATCH_SUFFIXES = frozenset(
@@ -55,17 +58,20 @@ class FolderWatcher:
     ) -> None:
         if interval <= 0:
             raise ValueError(f"interval must be > 0, got {interval}")
+        if not _COLLECTION_RE.fullmatch(collection):
+            raise ValueError(f"Invalid collection name: {collection!r}")
         self.engine = engine
         self.root = Path(root).resolve()
         self.collection = collection
         self.rules = IgnoreRules(self.root)
         self.interval = interval
         self.suffixes = suffixes
-        self._lock = lock if lock is not None else nullcontext()
+        self._lock = lock if lock is not None else threading.RLock()
         self._log = log
         self._applied: Snapshot | None = None  # what the collection reflects
         self._pending: Snapshot | None = None  # last differing snapshot, waiting to settle
         self._failed: dict[str, tuple[int, int]] = {}  # path -> stamp that failed to ingest
+        self._retry: set[str] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -102,20 +108,31 @@ class FolderWatcher:
         """Make the collection reflect `snap`; returns (ingested, removed, failed)."""
         from ragsql.cli import EXPECTED_ERRORS
 
-        if previous is None:  # first sync: compare against what the collection holds
-            stale = self._stored_sources() - set(snap)
+        if previous is None:  # first sync: compare only watched suffixes against the collection
+            watched_stored = {
+                s for s in self._stored_sources() if Path(s).suffix.lower() in self.suffixes
+            }
+            stale = watched_stored - set(snap)
             changed = sorted(snap)
         else:
             stale = set(previous) - set(snap)
             changed = sorted(rel for rel, stamp in snap.items() if previous.get(rel) != stamp)
+        self._retry.clear()
         ingested = failed = 0
         for i, rel in enumerate(changed, 1):
+            if self._stop.is_set():
+                return ingested, 0, failed
             if self._failed.get(rel) == snap[rel]:
                 continue  # already reported; retried once the file changes again
             try:
                 self._execute(f"INGEST FROM {_quote(glob.escape(rel))} INTO {self.collection}")
             except EXPECTED_ERRORS as exc:
-                self._failed[rel] = snap[rel]
+                # Transient I/O or provider errors (e.g. HTTP 429/503, booting Ollama) retry on
+                # the next tick instead of permanently blacklisting the file.
+                if isinstance(exc, (OSError, RuntimeError)):
+                    self._retry.add(rel)
+                else:
+                    self._failed[rel] = snap[rel]
                 failed += 1
                 self._say(f"skipped {rel}: {exc}")
                 continue
@@ -123,25 +140,30 @@ class FolderWatcher:
             ingested += 1
             if previous is None and i % 100 == 0:
                 self._say(f"indexed {i}/{len(changed)} files")
+        removed = 0
         for rel in sorted(stale):
+            if self._stop.is_set():
+                return ingested, removed, failed
             self._failed.pop(rel, None)
             try:
                 self._execute(f"DELETE FROM {self.collection} WHERE source = {_quote(rel)}")
+                removed += 1
             except KeyError:  # the collection does not exist yet: nothing to remove
                 pass
-        if ingested or stale or failed:
+        if ingested or removed or failed:
             self._say(
-                f"{self.collection}: {ingested} file(s) indexed, {len(stale)} removed"
+                f"{self.collection}: {ingested} file(s) indexed, {removed} removed"
                 + (f", {failed} failed" if failed else "")
             )
-        return ingested, len(stale), failed
+        return ingested, removed, failed
 
     def tick(self) -> bool:
         """One polling step; returns True when it changed the collection."""
         snap = self.snapshot()
         if self._applied is None:
             self.apply(snap, None)
-            self._applied = snap
+            if not self._stop.is_set():
+                self._record_applied(snap)
             return True
         if snap == self._applied:
             self._pending = None
@@ -150,8 +172,19 @@ class FolderWatcher:
             self._pending = snap
             return False
         self.apply(snap, self._applied)
-        self._applied, self._pending = snap, None
+        if not self._stop.is_set():
+            self._record_applied(snap)
         return True
+
+    def _record_applied(self, snap: Snapshot) -> None:
+        applied = snap.copy()
+        for rel in self._retry:
+            if self._applied is not None and rel in self._applied:
+                applied[rel] = self._applied[rel]
+            else:
+                del applied[rel]
+        self._applied = applied
+        self._pending = snap if self._retry else None
 
     def _run(self) -> None:
         from ragsql.cli import EXPECTED_ERRORS

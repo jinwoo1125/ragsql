@@ -379,3 +379,9 @@ def test_rag_search_only_on_content_column(op: str) -> None:
     with pytest.raises(PlanError, match="only support the 'content' column"):
         build_plan(parse(f"SELECT * FROM d WHERE source {op}"))
     assert isinstance(build_plan(parse(f"SELECT * FROM d WHERE content {op}")), SelectPlan)
+
+
+@pytest.mark.parametrize("columns", ["score, SCORE()", "source AS x, content AS x"])
+def test_duplicate_output_columns(columns: str) -> None:
+    with pytest.raises(PlanError, match="Duplicate output column"):
+        plan(f"SELECT {columns} FROM docs")

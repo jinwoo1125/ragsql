@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -349,4 +350,45 @@ def test_registry_backfills_embed_dim_and_rejects_inconsistent_batch(tmp_path: P
     ]
     with pytest.raises(ValueError, match="Inconsistent embedding dimensions"):
         backend.upsert_chunks("other", mixed)
+    backend.close()
+
+
+def test_drop_collection_rolls_back_when_registry_delete_fails() -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("docs", _sample_chunks())
+
+    class FailingConn(_RecordingConn):
+        def execute(self, sql: str, *args: object) -> object:
+            if sql.startswith("DELETE FROM") and args == (["docs"],):
+                raise duckdb.OperationalError("registry delete failed")
+            return super().execute(sql, *args)
+
+    connection = backend._conn
+    backend._conn = FailingConn(connection)
+    with pytest.raises(duckdb.OperationalError, match="registry delete failed"):
+        backend.drop_collection("docs")
+    backend._conn = connection
+    assert backend.has_collection("docs")
+    assert backend.show_collections() == [CollectionInfo(name="docs", chunk_count=4)]
+    assert backend.drop_collection("docs")
+    backend.close()
+
+
+def test_hnsw_shadow_rebuilds_when_metadata_appears() -> None:
+    backend = DuckDBBackend()
+    chunks = _sample_chunks()
+    backend.upsert_chunks("docs", [replace(chunks[0], metadata={})])
+    try:
+        backend.set_vector_index("docs", True)
+    except ValueError as exc:
+        if "vss extension" not in str(exc):
+            raise
+        pytest.skip(str(exc))
+    assert backend._ensure_shadow("docs")
+    assert backend._typed_keys["docs"] == {}
+    backend.upsert_chunks("docs", [chunks[2]])
+    assert "docs" not in backend._vec_built
+    assert "docs" not in backend._typed_keys
+    assert backend._ensure_shadow("docs")
+    assert "category" in backend._typed_keys["docs"]
     backend.close()
