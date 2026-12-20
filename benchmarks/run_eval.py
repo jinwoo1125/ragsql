@@ -193,10 +193,13 @@ def _fresh_engine(
     reranker: RerankerProvider,
     *,
     vector_index: bool = False,
+    adaptive_rerank: bool | None = None,
 ) -> Engine:
     backend = DuckDBBackend()
     backend.upsert_chunks("bench", chunks)
-    engine = Engine(backend=backend, embedder=embedder, reranker=reranker)
+    engine = Engine(
+        backend=backend, embedder=embedder, reranker=reranker, adaptive_rerank=adaptive_rerank
+    )
     if vector_index:  # approximate HNSW for SIMILAR TO ... LIMIT (#12)
         engine.execute("CREATE VECTOR INDEX ON bench")
     # Untimed warm-up of the hybrid + rerank path; optimize=False so no cache entry is created.

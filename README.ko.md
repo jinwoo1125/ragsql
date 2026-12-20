@@ -20,8 +20,8 @@
 - **RAG를 위한 하나의 선언형 언어**: 문서 적재와 동기화(`INGEST ... SYNC`), 메타데이터 필터(`IS NULL`, `LIKE`, `NOT` 등), 하이브리드 검색(`SIMILAR TO`, `KEYWORD MATCH`, 가중합 또는 RRF 결합의 `HYBRID MATCH`), 리랭킹(`RERANK TOP K`), 컨텍스트 확장(`EXPAND WINDOW`), 삭제(`DELETE FROM`), LLM 생성(`ASK ... WITH CITATIONS`), 프로파일링(`EXPLAIN ANALYZE`)을 깔끔한 SQL 문법으로 표현합니다. [SQL 한눈에 보기](#sql-한눈에-보기)를 참고하세요.
 - **내장 규칙 기반 쿼리 옵티마이저 (`optimize=True/False`)**:
   1. **메타데이터 Pre-Filter Pushdown**: 벡터/BM25 점수 계산 *전에* 메타데이터 필터를 DuckDB로 내려보냅니다(`prefilter` vs `postfilter`). 두 모드는 같은 행과 점수를 반환하며, 필터가 실행되는 위치만 다릅니다.
-  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DELETE` / `DROP` 시 자동으로 무효화됩니다.
-  3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
+  2. **시맨틱 캐시 조회**: `SIMILAR TO`와 `ASK`는 코사인 유사도가 0.99 이상이고 숫자·코드 토큰이 순서대로 일치할 때 캐시 결과를 재사용합니다. `Engine(semantic_cache_threshold=...)`로 유사도 임계값을 조정할 수 있습니다. `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DELETE` / `DROP` 시 자동으로 무효화됩니다.
+  3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 리랭킹을 생략할 수 있습니다. 기본으로 켜지는 경우는 mock 리랭커입니다. 실제 리랭커에서 켜려면 `--adaptive-rerank` 또는 `Engine(adaptive_rerank=True)`를 지정하세요.
   4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
 - **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
 - **다국어 토큰화**: Unicode + 한글 바이그램 BM25와 feature hashing이 영어와 한국어 코퍼스 모두에서 잘 동작합니다. 어미·조사가 다른 한국어 질의 103개에서 BM25만으로 MRR@5 0.88, 하이브리드 검색으로 Recall@3 0.95가 나왔고, 어간 추출과 n-gram 변형은 이보다 의미 있게 낫지 않았습니다(최대 +0.02 MRR, 오차 범위; #73, `benchmarks/run_korean_bm25.py`). 알려진 한계는 조사가 붙은 2글자 단어(`집에`)가 어간(`집`)과 맞지 않는다는 점입니다.
@@ -142,7 +142,7 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 
 ```sql
 -- 파일 적재. 다시 적재한 파일은 청크가 교체되지만 바뀐 청크만 다시 임베딩하고,
--- SYNC를 붙이면 이 패턴에서 디스크에서 지워진 파일의 청크도 정리합니다.
+-- SYNC를 붙이면 이 패턴에서 삭제됐거나 제외된 파일의 청크도 정리합니다.
 INGEST FROM 'examples/sample_docs/*.md' INTO kb
   CHUNK BY (size = 300, overlap = 40)
   WITH METADATA (category = 'policy', year = 2026)
@@ -173,7 +173,7 @@ CREATE VECTOR INDEX ON kb;
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |
-| 지운 파일 정리 | `INGEST ... SYNC` | 같은 패턴에서 파일이 사라진 문서만 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
+| 삭제·제외 파일 정리 | `INGEST ... SYNC` | 패턴 범위에서 파일이 사라졌거나 제외 규칙에 걸린 문서의 색인을 정리합니다. 패턴에 맞는 파일이 하나도 없으면 여전히 에러이므로, 오타나 분리된 디스크 때문에 컬렉션이 비지 않습니다. `EXPLAIN INGEST ... SYNC`로 지울 문서를 미리 볼 수 있습니다. |
 | 다시 적재 | `INGEST` 재실행(`SYNC` 유무 무관) | 텍스트가 바뀐 청크만 다시 임베딩하고, 바뀌지 않은 청크는 저장된 임베딩을 재사용합니다. 재사용 전에 그중 하나를 다시 임베딩해 값이 같은지 확인합니다. `--provider local`로 파일 77개(청크 1,967개)를 다시 적재하면, 바뀐 것이 없을 때 0.54초, 절반을 고쳤을 때 1.38초가 걸렸습니다. 전체를 다시 임베딩하면 34초입니다(`benchmarks/run_incremental.py`). |
 | 기타 | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -301,7 +301,7 @@ INGEST FROM 'docs/**/*.md' INTO kb
 
 이 저장소의 README·명세(질의 31개, `embeddinggemma-300m`, `HYBRID MATCH`)에서 `strategy = 'markdown', prefix = 'title'`은 Recall@1을 0.68에서 0.90으로 올렸고, 돌려준 글자 수는 오히려 줄었습니다. 같은 구역 이름을 쓰는 문서가 많으면 접두사 없는 제목 분할은 문서 문맥을 잃으므로 접두사와 함께 쓰세요(`benchmarks/run_chunking_eval.py`, #80).
 
-**제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있습니다. `INGEST ... SYNC`는 디스크에 남아 있지만 이제 제외되는 문서를 지우지 않습니다. 다시 읽지 않을 뿐이며 저장된 청크는 `DELETE`로 지울 때까지 남습니다.
+**제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있습니다. `INGEST ... SYNC`는 패턴으로 찾은 파일이 모두 제외될 때도 해당 파일의 청크를 색인에서 제거합니다. 디스크의 원본과 패턴 범위 밖의 적재 문서는 그대로 남습니다.
 
 **읽을 수 없는 파일.** UTF-8이 아니거나, 손상된 PDF·Office 파일이거나, extra가 없거나, 크기 제한을 넘는 파일은 이유와 함께 건너뛰었다고 보고하고 나머지 파일은 적재합니다. 맞은 파일이 모두 실패하면 첫 오류로 문장이 실패합니다.
 
@@ -499,7 +499,7 @@ uv run python benchmarks/run_eval.py
 uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
 ```
 
-옵션: `--provider mock|ollama|openai`(기본값 `mock`, 완전 오프라인), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N`(카테고리당 distractor 청크 수, 기본값 38). 실제 리랭커를 쓰면 `RerankSkips`는 옵티마이저가 아낀 리랭커 API 호출 수입니다.
+옵션: `--provider mock|ollama|openai`(기본값 `mock`, 완전 오프라인), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N`(카테고리당 distractor 청크 수, 기본값 38). `RerankSkips`는 적응형 생략 횟수입니다. `run_hard_eval.py`는 옵티마이저 비교에서 적응형 생략을 명시적으로 켭니다.
 
 5개 카테고리, 200개 청크의 합성 코퍼스에서 측정했습니다(평가 질의 10개, 내장 DuckDB, 오프라인 Mock 프로바이더). 지연 시간은 한 기기에서 한 번 실행한 값이며 실행마다 달라집니다. 패스당 질의가 10개라 p95는 사실상 가장 느린 질의의 값입니다.
 
@@ -529,7 +529,7 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 | Pass 1 (cold) | 1.00 | 1.00 | 1.11 ms | 1.16 ms | 0 | 10 |
 | Pass 2 (warm) | 1.00 | 1.00 | **0.09 ms** | 0.10 ms | 10 | 0 |
 
-> **결과**: 콜드 질의에서 옵티마이저는 **1.08배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **12.71배 빠릅니다**. 200청크에서는 콜드 차이가 작습니다. 행이 적어 prefilter pushdown으로 아끼는 양이 적고, 지연 구체화(#44, #45)는 postfilter의 SQL 1회 대신 2회를 실행하기 때문입니다. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
+> **결과**: 콜드 질의에서 옵티마이저는 **1.08배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **12.71배 빠릅니다**. 200청크에서는 콜드 차이가 작습니다. 행이 적어 prefilter pushdown으로 아끼는 양이 적고, 지연 구체화(#44, #45)는 postfilter의 SQL 1회 대신 2회를 실행하기 때문입니다. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(캐시가 적중하면 원격 리랭커나 LLM 호출도 줄일 수 있습니다).
 
 ### 2c. 하드 네거티브 평가 (`run_hard_eval.py`)
 

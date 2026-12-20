@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ from typing import Any, TypeAlias
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
-from ragsql.chunker import is_in_root_document, load_report, matched_doc_ids
+from ragsql.chunker import is_in_root_document, load_report, matched_sync_sources
 from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
 from ragsql.planner import (
@@ -48,7 +49,7 @@ class IngestResult:
     files_loaded: int
     chunks_inserted: int
     embed_model: str
-    documents_pruned: int = 0  # INGEST ... SYNC: documents whose files were deleted
+    documents_pruned: int = 0  # INGEST ... SYNC: deleted or ignored files
     chunks_reused: int = 0  # chunks whose stored embedding was reused, not re-embedded (#79)
     # (source, reason) of matched files that could not be read; the others were ingested (#83)
     files_skipped: tuple[tuple[str, str], ...] = ()
@@ -164,6 +165,18 @@ ExecutionResult: TypeAlias = ExecutableResult | ExplainResult
 
 # --- Semantic Cache ---
 
+_DEFAULT_SEMANTIC_CACHE_THRESHOLD = 0.99
+_PROTECTED_QUERY_TOKENS = re.compile(
+    r"`[^`\n]+`|\b[A-Za-z_]+(?:[-.#][A-Za-z_]+)*[-.#]?\d[\w.-]*"
+    r"|\b[A-Za-z][A-Za-z0-9]*_[A-Za-z_0-9]+"
+    r"|[-+#]?\d+(?:[.,:/-]\d+)*(?:%|[A-Za-z_][A-Za-z_\d]*)?"
+)
+
+
+def _protected_query_tokens(query: str) -> tuple[str, ...]:
+    """Keep numeric literals, digit-bearing codes, snake_case and backticked code in order."""
+    return tuple(_PROTECTED_QUERY_TOKENS.findall(query))
+
 
 def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if len(a) != len(b) or not a:
@@ -186,27 +199,37 @@ class _SemanticCache:
     """In-memory LRU cache scoped by query signature.
 
     With an embedding, a lookup hits the most similar entry (cosine >= threshold) in
-    the same scope; with ``embedding=None`` only an exact scope match hits.
+    the same scope and with identical protected tokens. With ``embedding=None`` only an
+    exact scope match hits.
     """
 
-    def __init__(self, threshold: float = 0.95, max_size: int = 256) -> None:
+    def __init__(
+        self, threshold: float = _DEFAULT_SEMANTIC_CACHE_THRESHOLD, max_size: int = 256
+    ) -> None:
         self.threshold = threshold
         self.max_size = max_size
-        self._entries: OrderedDict[tuple[str, tuple[float, ...] | None], _CacheEntry] = (
-            OrderedDict()
-        )
+        self._entries: OrderedDict[
+            tuple[str, tuple[str, ...], tuple[float, ...] | None], _CacheEntry
+        ] = OrderedDict()
 
-    def lookup(self, scope_key: str, embedding: Sequence[float] | None) -> Any | None:
+    def lookup(
+        self, scope_key: str, embedding: Sequence[float] | None, *, query: str = ""
+    ) -> Any | None:
+        tokens = _protected_query_tokens(query) if embedding is not None else ()
         if embedding is None:
-            best_key: tuple[str, tuple[float, ...] | None] | None = (scope_key, None)
+            best_key: tuple[str, tuple[str, ...], tuple[float, ...] | None] | None = (
+                scope_key,
+                tokens,
+                None,
+            )
             if best_key not in self._entries:
                 return None
         else:
             best_key, best_sim = None, -1.0
             for key in self._entries:
-                if key[0] != scope_key or key[1] is None:
+                if key[0] != scope_key or key[1] != tokens or key[2] is None:
                     continue
-                sim = _cosine_similarity(key[1], embedding)
+                sim = _cosine_similarity(key[2], embedding)
                 if sim >= self.threshold and sim > best_sim:
                     best_key, best_sim = key, sim
             if best_key is None:
@@ -220,8 +243,11 @@ class _SemanticCache:
         scope_key: str,
         embedding: Sequence[float] | None,
         value: Any,
+        *,
+        query: str = "",
     ) -> None:
-        key = (scope_key, None if embedding is None else tuple(embedding))
+        tokens = _protected_query_tokens(query) if embedding is not None else ()
+        key = (scope_key, tokens, None if embedding is None else tuple(embedding))
         self._entries[key] = _CacheEntry(collection=collection, value=value)
         self._entries.move_to_end(key)
         while len(self._entries) > self.max_size:
@@ -239,7 +265,11 @@ class _SemanticCache:
 
 
 class Engine:
-    """End-to-end RAGSQL query execution engine."""
+    """End-to-end RAGSQL query execution engine.
+
+    With the optimizer enabled, adaptive rerank is on for the built-in mock reranker
+    only by default. Set adaptive_rerank=True to opt in with a real reranker.
+    """
 
     def __init__(
         self,
@@ -249,7 +279,8 @@ class Engine:
         reranker: RerankerProvider | None = None,
         llm: LLMProvider | None = None,
         optimize: bool = True,
-        semantic_cache_threshold: float = 0.95,
+        semantic_cache_threshold: float = _DEFAULT_SEMANTIC_CACHE_THRESHOLD,
+        adaptive_rerank: bool | None = None,
         base_dir: Path | None = None,
         allow_outside_root: bool = False,
     ) -> None:
@@ -258,6 +289,7 @@ class Engine:
         self.reranker: RerankerProvider = reranker or MockRerankerProvider()
         self.llm: LLMProvider = llm or MockLLMProvider()
         self.optimize = optimize
+        self.adaptive_rerank = adaptive_rerank
         self.base_dir = base_dir
         self.allow_outside_root = allow_outside_root
         self._cache = _SemanticCache(threshold=semantic_cache_threshold)
@@ -279,7 +311,10 @@ class Engine:
         use_opt = self.optimize if optimize is None else optimize
         self._last_debug_ms = 0.0
         stmt = parse(sql)
-        plan = build_plan(stmt, optimize=use_opt)
+        adaptive_rerank = self.adaptive_rerank
+        if adaptive_rerank is None:
+            adaptive_rerank = isinstance(self.reranker, MockRerankerProvider)
+        plan = build_plan(stmt, optimize=use_opt, adaptive_rerank=adaptive_rerank)
         if isinstance(plan, ExplainPlan):
             return self._execute_explain(plan, optimized=use_opt, debug=debug)
         if debug and isinstance(plan, SelectPlan) and plan.search is not None:
@@ -459,6 +494,7 @@ class Engine:
             respect_gitignore=plan.respect_gitignore,
             strategy=plan.chunk_strategy,
             prefix=plan.chunk_prefix,
+            allow_all_ignored=plan.sync,
         )
         doc_ids, text_chunks = report.doc_ids, report.chunks
         if trace is not None:
@@ -485,7 +521,7 @@ class Engine:
         pruned: list[tuple[str, str]] = []
         if plan.sync:
             t_prune = time.perf_counter()
-            pruned = self._sync_targets(plan, set(doc_ids))
+            pruned = self._sync_targets(plan, set(doc_ids), report.ignored_sources)
             if trace is not None:
                 trace.append(
                     ExplainStep(
@@ -606,14 +642,14 @@ class Engine:
         reused = sum(1 for t in texts if t in stored and t not in missing)
         return [vectors[t] for t in texts], reused, len(fresh)
 
-    def _sync_targets(self, plan: IngestPlan, found: set[str]) -> list[tuple[str, str]]:
-        """SYNC: (doc_id, source) of stored documents under the pattern whose files are gone.
-
-        A file that still exists but is now ignored by `.gitignore` (#83) is not pruned: it
-        is no longer read, and its stored chunks stay.
+    def _sync_targets(
+        self, plan: IngestPlan, found: set[str], ignored_sources: frozenset[str]
+    ) -> list[tuple[str, str]]:
+        """SYNC: (doc_id, source) of stored documents under the pattern that are gone or ignored.
 
         Only documents ingested from inside the root qualify: outside-root ones keep just a
         file name, which cannot be matched against a root-relative pattern reliably.
+        Ignored paths are used as matched, so an ignored symlink does not prune its target.
         """
         list_documents = getattr(self.backend, "list_documents", None)
         if list_documents is None:
@@ -631,7 +667,7 @@ class Engine:
             if doc_id not in found
             and source_matches(pattern, source)
             and is_in_root_document(doc_id, source)
-            and _confirmed_deleted(root, source)
+            and (source in ignored_sources or _confirmed_deleted(root, source))
         ]
 
     def _check_collection_exists(self, collection: str) -> None:
@@ -681,9 +717,10 @@ class Engine:
         # Only SIMILAR TO matches by embedding similarity. KEYWORD/HYBRID scopes hold the
         # normalized query and are looked up with embedding=None before embedding the query.
         cache_embedding = query_embedding if uses_vec_cache else None
+        cache_query = plan.search.query if plan.search is not None else ""
         if use_cache:
             t_cache = time.perf_counter()
-            cached = self._cache.lookup(scope_key, cache_embedding)
+            cached = self._cache.lookup(scope_key, cache_embedding, query=cache_query)
             if cached is not None:
                 cached_result, cached_hits = cached
                 if trace is not None:
@@ -786,7 +823,9 @@ class Engine:
             rerank_skipped=rerank_skipped,
         )
         if use_cache:
-            self._cache.put(plan.collection, scope_key, cache_embedding, (result, list(hits)))
+            self._cache.put(
+                plan.collection, scope_key, cache_embedding, (result, list(hits)), query=cache_query
+            )
         return result, hits, query_embedding
 
     def _apply_rerank(
@@ -884,7 +923,9 @@ class Engine:
                 [plan.question],
                 model=self.backend.collection_embed_model(plan.context.collection),
             )[0]
-            cached: AskResult | None = self._cache.lookup(ask_scope, ask_embedding)
+            cached: AskResult | None = self._cache.lookup(
+                ask_scope, ask_embedding, query=plan.question
+            )
             if cached is not None:
                 if trace is not None:
                     trace.append(
@@ -954,7 +995,9 @@ class Engine:
             cache_hit=False,
         )
         if plan.use_semantic_cache and ask_embedding is not None:
-            self._cache.put(plan.context.collection, ask_scope, ask_embedding, result)
+            self._cache.put(
+                plan.context.collection, ask_scope, ask_embedding, result, query=plan.question
+            )
         return result
 
     def _execute_explain(
@@ -983,13 +1026,13 @@ class Engine:
             planned_steps = _describe_planned_steps(inner)
             if isinstance(inner, IngestPlan) and inner.sync:
                 # Preview what SYNC would prune: globbing only, nothing is read or written.
-                found = matched_doc_ids(
+                found, ignored = matched_sync_sources(
                     inner.source,
                     base_dir=self.base_dir,
                     allow_outside_root=self.allow_outside_root,
                     respect_gitignore=inner.respect_gitignore,
                 )
-                pruned = self._sync_targets(inner, set(found))
+                pruned = self._sync_targets(inner, found, ignored)
                 planned_steps = [
                     ExplainStep(
                         name="Prune",
@@ -1101,6 +1144,7 @@ def _select_cache_scope(plan: SelectPlan) -> str:
             plan.rrf_k,
             plan.candidate_limit,
             plan.rerank,
+            plan.adaptive_rerank,
             plan.order_by,
             plan.projections,
             plan.expand_window,
@@ -1109,11 +1153,12 @@ def _select_cache_scope(plan: SelectPlan) -> str:
 
 
 def _ask_cache_scope(plan: AskPlan) -> str:
+    search = plan.context.search
     return repr(
         (
             "ask",
             _select_cache_scope(plan.context),
-            _normalize_query(plan.context.search.query) if plan.context.search else None,
+            search.query if search and search.kind == "similar" else None,
             plan.model,
             plan.with_citations,
         )
@@ -1231,7 +1276,11 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         if uses_vec_cache:
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         if plan.use_semantic_cache:
-            detail = "cosine >= threshold" if uses_vec_cache else "exact query match"
+            detail = (
+                "cosine >= threshold and protected tokens match"
+                if uses_vec_cache
+                else "exact query match"
+            )
             steps.append(ExplainStep(name="SemanticCacheLookup", detail=detail))
         if needs_embedding and not uses_vec_cache:
             assert plan.search is not None
@@ -1262,7 +1311,12 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
     if isinstance(plan, AskPlan):
         steps = []
         if plan.use_semantic_cache:
-            steps.append(ExplainStep(name="AskSemanticCacheLookup", detail="cosine >= threshold"))
+            steps.append(
+                ExplainStep(
+                    name="AskSemanticCacheLookup",
+                    detail="cosine >= threshold and protected tokens match",
+                )
+            )
         steps.extend(_describe_planned_steps(plan.context))
         steps.append(
             ExplainStep(

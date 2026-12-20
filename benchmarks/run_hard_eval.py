@@ -652,7 +652,7 @@ def run_benchmark(
 
     cold: dict[str, dict[str, Any]] = {}
     for mode, opt in (("off", False), ("on", True)):
-        engine = _fresh_engine(chunks, embedder, reranker)
+        engine = _fresh_engine(chunks, embedder, reranker, adaptive_rerank=True)
         runs = _run_cases(engine, _optimizer_sql, cases, optimize=opt)
         engine.close()
         cold[mode] = summarize_with_buckets(runs)
@@ -672,7 +672,7 @@ def run_benchmark(
         "speedup_avg": off["avg_ms"] / max(on["avg_ms"], 1e-9),
     }
 
-    engine = _fresh_engine(chunks, embedder, reranker)
+    engine = _fresh_engine(chunks, embedder, reranker, adaptive_rerank=True)
     first = _run_cases(engine, _optimizer_sql, cases, optimize=True)
     second = _run_cases(engine, _optimizer_sql, cases, optimize=True)
     engine.close()
