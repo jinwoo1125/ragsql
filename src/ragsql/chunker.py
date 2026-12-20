@@ -54,12 +54,13 @@ def chunk_spans(text: str, size: int = 500, overlap: int = 50) -> list[tuple[int
     while start < length:
         end = min(start + size, length)
         if end < length:
-            # Prefer breaking on paragraph or whitespace in the second half of the window
-            min_break = start + max(size // 2, 1)
-            cut = cleaned.rfind("\n\n", min_break, end)
-            if cut == -1:
+            # Prefer breaking on paragraph or whitespace in the second half of the window,
+            # while always advancing past `overlap` so soft breaks never cause 1-char slides.
+            min_break = start + max(size // 2, overlap + 1, 1)
+            cut = cleaned.rfind("\n\n", min_break, end) if min_break < end else -1
+            if cut == -1 and min_break < end:
                 cut = cleaned.rfind("\n", min_break, end)
-            if cut == -1:
+            if cut == -1 and min_break < end:
                 cut = cleaned.rfind(" ", min_break, end)
             if cut > start:
                 end = cut
@@ -311,7 +312,7 @@ def code_paths(text: str, chunks: list[str], language: str | None) -> list[tuple
         if at is None:
             out.append(())
             continue
-        pos = at
+        pos = at + 1
         offset = next((i for i, ln in enumerate(chunk_lines) if _definition_name(ln, language)), 0)
         out.append(stacks[min(at + offset, len(stacks) - 1)])
     return out
@@ -321,7 +322,24 @@ def code_paths(text: str, chunks: list[str], language: str | None) -> list[tuple
 
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _MD_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_MD_FENCE = re.compile(r"^\s*(```|~~~)")
+_MD_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+
+def _update_fence(line: str, fence: tuple[str, int] | None) -> tuple[str, int] | None:
+    """Track CommonMark fenced code blocks (char and minimum opening length)."""
+    match = _MD_FENCE.match(line)
+    if not match:
+        return fence
+    marker, info = match.group(1), match.group(2)
+    ch, length = marker[0], len(marker)
+    if fence is None:
+        if ch == "`" and "`" in info:
+            return None
+        return (ch, length)
+    open_ch, open_len = fence
+    if ch == open_ch and length >= open_len and not info.strip():
+        return None
+    return fence
 
 
 def _heading_title(raw: str) -> str:
@@ -330,12 +348,13 @@ def _heading_title(raw: str) -> str:
 
 def markdown_title(text: str) -> str | None:
     """The first level-1 heading outside fenced code, if any."""
-    in_fence = False
+    fence: tuple[str, int] | None = None
     for line in text.splitlines():
-        if _MD_FENCE.match(line):
-            in_fence = not in_fence
+        new_fence = _update_fence(line, fence)
+        if new_fence != fence:
+            fence = new_fence
             continue
-        match = None if in_fence else _MD_HEADING.match(line)
+        match = None if fence is not None else _MD_HEADING.match(line)
         if match and len(match.group(1)) == 1:
             return _heading_title(match.group(2)) or None
     return None
@@ -350,7 +369,7 @@ def markdown_sections(text: str) -> list[tuple[tuple[str, ...], str]]:
     out: list[tuple[tuple[str, ...], str]] = []
     path: list[tuple[int, str]] = []
     buf: list[str] = []
-    in_fence = False
+    fence: tuple[str, int] | None = None
 
     def flush() -> None:
         body = "\n".join(buf).strip()
@@ -360,9 +379,8 @@ def markdown_sections(text: str) -> list[tuple[tuple[str, ...], str]]:
         buf.clear()
 
     for line in text.splitlines():
-        if _MD_FENCE.match(line):
-            in_fence = not in_fence
-        match = None if in_fence else _MD_HEADING.match(line)
+        fence = _update_fence(line, fence)
+        match = None if fence is not None else _MD_HEADING.match(line)
         if match:
             flush()
             level = len(match.group(1))
@@ -632,6 +650,34 @@ def ignore_rules_for(pattern: str, root: Path, respect_gitignore: bool) -> Ignor
     return IgnoreRules(root)
 
 
+def _can_escape_root(search_pattern: str, root: Path) -> bool:
+    """True when `search_pattern` can match above `root`, treating `**` as 0 segments."""
+    pat_path = Path(search_pattern)
+    if not pat_path.is_absolute():
+        return True
+    parts = pat_path.parts
+    first_magic = next(
+        (i for i, part in enumerate(parts[1:], 1) if any(ch in "*?[" for ch in part)),
+        len(parts),
+    )
+    literal = Path(os.path.normpath(str(Path(*parts[:first_magic]))))
+    if not literal.is_relative_to(root):
+        return True
+    min_depth = len(literal.relative_to(root).parts)
+    for part in parts[first_magic:]:
+        if part in ("", "."):
+            continue
+        if part == "**":
+            continue  # ** can match zero directories
+        if part == "..":
+            min_depth -= 1
+            if min_depth < 0:
+                return True
+        else:
+            min_depth += 1
+    return False
+
+
 def _matched_files(
     pattern: str, base_dir: Path | None, allow_outside_root: bool, respect_gitignore: bool = True
 ) -> tuple[list[tuple[Path, str, str]], int]:
@@ -639,16 +685,25 @@ def _matched_files(
     how many matched files the ignore rules left out."""
     root = (base_dir or Path.cwd()).resolve()
     search_pattern = pattern if Path(pattern).is_absolute() else str(root / pattern)
-    # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' never walks the filesystem.
-    if not allow_outside_root and not Path(os.path.normpath(search_pattern)).is_relative_to(root):
+    # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' or '**/../..' never walks
+    # outside the root (normpath alone treats `**` as cancelling `..`).
+    if not allow_outside_root and _can_escape_root(search_pattern, root):
         raise ValueError(f"Path {pattern!r} is outside the allowed root directory")
     matched = sorted(p for p in glob.glob(search_pattern, recursive=True) if Path(p).is_file())
     if not matched:
         raise FileNotFoundError(f"No files matched pattern: {pattern!r}")
     rules = ignore_rules_for(pattern, root, respect_gitignore)
     out = []
+    seen_doc_ids: set[str] = set()
     ignored = 0
     for raw_path in matched:
+        # Check ignore rules on the matched path BEFORE resolving symlinks so ignored
+        # directories (e.g. `venv/bin/python -> /usr/bin/...`) never crash INGEST.
+        rel = Path(os.path.normpath(raw_path))
+        rel_text = rel.relative_to(root).as_posix() if rel.is_relative_to(root) else None
+        if rules is not None and rel_text is not None and rules.is_path_ignored(rel_text):
+            ignored += 1
+            continue
         path = Path(raw_path).resolve()
         if not allow_outside_root and not path.is_relative_to(root):
             raise ValueError(f"Path {pattern!r} resolves outside the allowed root directory")
@@ -660,14 +715,11 @@ def _matched_files(
             # but the id hashes the full path so a/readme.md and b/readme.md don't collide.
             display_source = path.name
             doc_key = path.as_posix()
-        else:
-            # The matched path itself (not its symlink target) decides, as git would.
-            rel = Path(os.path.normpath(raw_path))
-            rel_text = rel.relative_to(root).as_posix() if rel.is_relative_to(root) else None
-            if rules is not None and rel_text is not None and rules.is_path_ignored(rel_text):
-                ignored += 1
-                continue
-        out.append((path, display_source, doc_id_for(doc_key)))
+        doc_id = doc_id_for(doc_key)
+        if doc_id in seen_doc_ids:
+            continue
+        seen_doc_ids.add(doc_id)
+        out.append((path, display_source, doc_id))
     if not out:
         raise FileNotFoundError(
             f"All {ignored} file(s) matching {pattern!r} are ignored by .gitignore or the "
