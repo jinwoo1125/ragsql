@@ -282,17 +282,59 @@ def test_all_matches_ignored_explains_the_opt_out(repo: Path) -> None:
     engine.close()
 
 
-def test_sync_keeps_documents_that_became_ignored(repo: Path) -> None:
-    # Ignored files that still exist are not re-read, but SYNC does not delete them either.
+def test_sync_prunes_newly_ignored_documents_only_under_its_pattern(repo: Path) -> None:
+    (repo / "docs/.gitignore").unlink()
     engine = Engine(base_dir=repo)
-    engine.execute("INGEST FROM '**/*.md' INTO kb WITH (respect_gitignore = false)")
-    preview = engine.execute("EXPLAIN INGEST FROM '**/*.md' INTO kb SYNC")
+    engine.execute("INGEST FROM 'docs/*.md' INTO kb")
+    engine.execute("INGEST FROM 'secret/token.md' INTO kb")
+    (repo / "docs/.gitignore").write_text("draft.md\n")
+    stmt = "INGEST FROM 'docs/*.md' INTO kb SYNC"
+    preview = engine.execute(f"EXPLAIN {stmt}")
     assert isinstance(preview, ExplainResult)
-    assert next(s for s in preview.steps if s.name == "Prune").output_count == 0
-    (repo / "docs/guide.md").unlink()  # really deleted: still pruned
-    result = engine.execute("INGEST FROM '**/*.md' INTO kb SYNC")
+    prune = next(s for s in preview.steps if s.name == "Prune")
+    assert prune.output_count == 1
+    assert "docs/draft.md" in prune.detail
+    assert _sources(engine) == ["docs/draft.md", "docs/guide.md", "secret/token.md"]
+    result = engine.execute(stmt)
+    assert isinstance(result, IngestResult)
     assert result.documents_pruned == 1
-    assert _sources(engine) == ["README.md", "docs/draft.md", "secret/token.md"]
+    assert result.files_ignored == 1
+    assert _sources(engine) == ["docs/guide.md", "secret/token.md"]
+    assert (repo / "docs/draft.md").is_file()
+    assert all(
+        row["score"] == 0.0
+        for row in engine.execute("SELECT * FROM kb WHERE content KEYWORD MATCH 'draft'").rows
+    )
+    engine.close()
+
+
+def test_sync_when_every_match_is_ignored(repo: Path) -> None:
+    stmt = "INGEST FROM 'node_modules/**/*.js' INTO kb"
+    engine = Engine(base_dir=repo)
+    engine.execute(f"{stmt} WITH (respect_gitignore = false) SYNC")
+    assert _sources(engine) == ["node_modules/pkg/index.js"]
+    preview = engine.execute(f"EXPLAIN {stmt} SYNC")
+    assert isinstance(preview, ExplainResult)
+    assert next(s for s in preview.steps if s.name == "Prune").output_count == 1
+    result = engine.execute(f"{stmt} SYNC")
+    assert isinstance(result, IngestResult)
+    assert (result.files_loaded, result.files_ignored, result.documents_pruned) == (0, 1, 1)
+    assert _sources(engine) == []
+    engine.close()
+
+
+def test_sync_ignoring_symlink_does_not_prune_manually_ingested_target(repo: Path) -> None:
+    try:
+        (repo / "docs/alias.md").symlink_to(repo / "docs/guide.md")
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks unavailable")
+    (repo / "docs/.gitignore").write_text("alias.md\n")
+    engine = Engine(base_dir=repo)
+    engine.execute("INGEST FROM 'docs/guide.md' INTO kb")
+    result = engine.execute("INGEST FROM 'docs/a*.md' INTO kb SYNC")
+    assert isinstance(result, IngestResult)
+    assert (result.files_ignored, result.documents_pruned) == (1, 0)
+    assert _sources(engine) == ["docs/guide.md"]
     engine.close()
 
 

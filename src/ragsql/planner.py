@@ -138,19 +138,19 @@ Plan: TypeAlias = ExecutablePlan | ExplainPlan
 # --- Planning ---
 
 
-def build_plan(stmt: Statement, *, optimize: bool = True) -> Plan:
+def build_plan(stmt: Statement, *, optimize: bool = True, adaptive_rerank: bool = True) -> Plan:
     """Validate a statement and build its (optionally optimized) execution plan."""
     match stmt:
         case ExplainStatement():
-            inner = build_plan(stmt.statement, optimize=optimize)
+            inner = build_plan(stmt.statement, optimize=optimize, adaptive_rerank=adaptive_rerank)
             assert not isinstance(inner, ExplainPlan)  # grammar forbids nested EXPLAIN
             return ExplainPlan(plan=inner, analyze=stmt.analyze)
         case IngestStatement():
             return _plan_ingest(stmt)
         case SelectStatement():
-            return _plan_select(stmt, optimize)
+            return _plan_select(stmt, optimize, adaptive_rerank)
         case AskStatement():
-            return _plan_ask(stmt, optimize)
+            return _plan_ask(stmt, optimize, adaptive_rerank)
         case ShowCollectionsStatement():
             return ShowCollectionsPlan()
         case DropCollectionStatement():
@@ -206,7 +206,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
     )
 
 
-def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
+def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: bool) -> SelectPlan:
     metadata_filter, search = _split_where(stmt.where)
     vector_weight, bm25_weight, hybrid_fusion, rrf_k = _hybrid_options(search)
 
@@ -252,7 +252,7 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
     if use_semantic_cache:
         rules.append("semantic_cache_lookup")
 
-    adaptive_rerank = optimize and rerank is not None
+    adaptive_rerank = optimize and enable_adaptive_rerank and rerank is not None
     if adaptive_rerank:
         rules.append("adaptive_rerank")
 
@@ -297,8 +297,8 @@ def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
     return DeletePlan(collection=stmt.collection.lower(), metadata_filter=stmt.where)
 
 
-def _plan_ask(stmt: AskStatement, optimize: bool) -> AskPlan:
-    context = _plan_select(stmt.context, optimize)
+def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskPlan:
+    context = _plan_select(stmt.context, optimize, adaptive_rerank)
     rules = context.applied_rules
     if optimize and "semantic_cache_lookup" not in rules:
         rules += ("semantic_cache_lookup",)

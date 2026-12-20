@@ -20,8 +20,8 @@ Relational databases are fast and easy to reason about because developers declar
 - **One Declarative Language for RAG**: Express document ingestion and sync (`INGEST ... SYNC`), metadata filters (`IS NULL`, `LIKE`, `NOT`, ...), hybrid retrieval (`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH` with weighted or RRF fusion), reranking (`RERANK TOP K`), context expansion (`EXPAND WINDOW`), deletion (`DELETE FROM`), LLM generation (`ASK ... WITH CITATIONS`), and profiling (`EXPLAIN ANALYZE`) in clean SQL syntax. See [SQL at a Glance](#sql-at-a-glance).
 - **Built-in Rule-Based Query Optimizer (`optimize=True/False`)**:
   1. **Metadata Pre-Filter Pushdown**: pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`). Both modes return identical rows and scores; only where the filter runs differs.
-  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DELETE` / `DROP`.
-  3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
+  2. **Semantic Cache Lookup**: reuses results for `SIMILAR TO` and answers for `ASK` when cosine similarity is at least 0.99 and numeric literals and code tokens match in order. Set `Engine(semantic_cache_threshold=...)` to tune similarity. `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DELETE` / `DROP`.
+  3. **Adaptive Reranking**: can skip reranking when the top candidate leads the runner-up by at least 15% (`(s1 - s2) / s1 >= 0.15`). Enabled by default with the mock reranker. Opt in with a real reranker using `--adaptive-rerank` or `Engine(adaptive_rerank=True)`.
   4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
 - **Multilingual Tokenization**: Built-in Unicode + Hangul bigram BM25 and feature hashing work cleanly across both English and Korean corpora. On 103 Korean queries with varied endings and particles, BM25 alone reaches MRR@5 0.88 and hybrid search Recall@3 0.95; stemming and n-gram variants did not meaningfully beat it (at most +0.02 MRR, within noise; #73, `benchmarks/run_korean_bm25.py`). A known gap: a two-syllable word with a particle (`집에`) does not match its bare stem (`집`).
@@ -143,7 +143,7 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 ```sql
 -- Load files. Re-ingesting a file replaces its chunks, but only changed chunks are
 -- embedded again; SYNC also removes the chunks of files under this pattern that
--- were deleted from disk.
+-- were deleted from disk or are now ignored.
 INGEST FROM 'examples/sample_docs/*.md' INTO kb
   CHUNK BY (size = 300, overlap = 40)
   WITH METADATA (category = 'policy', year = 2026)
@@ -174,7 +174,7 @@ CREATE VECTOR INDEX ON kb;
 | Neighbouring chunks | `EXPAND WINDOW <n>` | After `RERANK`, each hit's content is widened with up to `n` chunks before and after it in the same document. Hits whose windows overlap or touch merge into one, keeping the best rank and score. |
 | Delete chunks | `DELETE FROM <collection> [WHERE <filters>]` | Without `WHERE`, every chunk is deleted but the collection stays. Chunks and their BM25 index go in one transaction. |
 | Vector index | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | Opt-in HNSW index (DuckDB `vss`) for `SIMILAR TO`, with or without metadata filters, when it has a candidate limit (`LIMIT`, or the 20 candidates the optimizer gives `RERANK` without `LIMIT`). Approximate: the returned rows keep exact scores and order, but a few of the exact top rows can be missed. Other searches stay exact. The setting is saved in the file, but the index lives in memory and is rebuilt on first use after a reopen. See [Vector index](#vector-index-create-vector-index). |
-| Prune deleted files | `INGEST ... SYNC` | Only documents under the same pattern whose files are gone. If the pattern now matches no file, it is still an error, so a typo or an unmounted disk cannot empty a collection. `EXPLAIN INGEST ... SYNC` previews what would be removed. |
+| Prune deleted or ignored files | `INGEST ... SYNC` | Removes indexed documents within the pattern whose files are gone or now ignored. If the pattern now matches no file, it is still an error, so a typo or an unmounted disk cannot empty a collection. `EXPLAIN INGEST ... SYNC` previews what would be removed. |
 | Re-ingest | `INGEST` again (with or without `SYNC`) | Only chunks whose text changed are embedded again; unchanged ones reuse their stored embedding, checked first by re-embedding one of them. With `--provider local`, re-ingesting 77 files (1,967 chunks) took 0.54 s with nothing changed and 1.38 s with half the files edited, against 34 s for a full re-embed (`benchmarks/run_incremental.py`). |
 | Other | `ASK '<q>' WITH CONTEXT (SELECT ...) [WITH CITATIONS]`, `EXPLAIN [ANALYZE] ...`, `SHOW COLLECTIONS`, `DROP COLLECTION <collection>` | |
 
@@ -302,7 +302,7 @@ INGEST FROM 'docs/**/*.md' INTO kb
 
 On this repository's README/spec (31 queries, `embeddinggemma-300m`, `HYBRID MATCH`), `strategy = 'markdown', prefix = 'title'` raised Recall@1 from 0.68 to 0.90 while returning fewer characters. Heading splits without a prefix lose the document context when many documents share the same section names, so use them with a prefix (`benchmarks/run_chunking_eval.py`, #80).
 
-**Ignored files.** A wildcard pattern skips what `git` would ignore: `.gitignore` files under the working directory, plus a default list (`.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, lock files, `.duckdb` files). A file named without wildcards is always read, and `INGEST ... WITH (respect_gitignore = false)` turns the rules off. `INGEST ... SYNC` does not remove documents that are now ignored but still on disk: they are no longer re-read, and their stored chunks stay until you `DELETE` them.
+**Ignored files.** A wildcard pattern skips what `git` would ignore: `.gitignore` files under the working directory, plus a default list (`.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, lock files, `.duckdb` files). A file named without wildcards is always read, and `INGEST ... WITH (respect_gitignore = false)` turns the rules off. `INGEST ... SYNC` removes stored chunks for ignored files matched by the pattern, even when every matching file is ignored. The files stay on disk, and indexed documents outside the pattern stay in the collection.
 
 **Unreadable files.** A file that cannot be read (not UTF-8, a damaged PDF or Office file, a missing extra, over the size limit) is skipped and reported with its reason; the other files are still ingested. When every matched file fails, the statement fails with the first error.
 
@@ -500,7 +500,7 @@ uv run python benchmarks/run_eval.py
 uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
 ```
 
-Options: `--provider mock|ollama|openai` (default `mock`, fully offline), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N` (distractor chunks per category, default 38). With a real reranker, `RerankSkips` counts the reranker API calls the optimizer avoided.
+Options: `--provider mock|ollama|openai` (default `mock`, fully offline), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N` (distractor chunks per category, default 38). `RerankSkips` counts adaptive skips. `run_hard_eval.py` explicitly enables adaptive skipping for the optimizer comparison.
 
 Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation queries, embedded DuckDB, offline Mock providers). Latencies are from a single run on one machine and vary between runs; with 10 queries per pass, p95 is effectively the slowest query.
 
@@ -530,7 +530,7 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 | Pass 1 (cold) | 1.00 | 1.00 | 1.11 ms | 1.16 ms | 0 | 10 |
 | Pass 2 (warm) | 1.00 | 1.00 | **0.09 ms** | 0.10 ms | 10 | 0 |
 
-> **Result**: on cold queries the optimizer is **1.08x faster**; repeated queries are served from the semantic cache **12.71x faster**. The cold gap is small on 200 chunks: prefilter pushdown saves little on so few rows, and late materialization (#44, #45) runs two SQL statements where the postfilter runs one. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
+> **Result**: on cold queries the optimizer is **1.08x faster**; repeated queries are served from the semantic cache **12.71x faster**. The cold gap is small on 200 chunks: prefilter pushdown saves little on so few rows, and late materialization (#44, #45) runs two SQL statements where the postfilter runs one. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (cache hits can also avoid remote reranker or LLM calls).
 
 ### 2c. Hard-Negative Evaluation (`run_hard_eval.py`)
 

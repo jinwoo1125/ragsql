@@ -1,7 +1,7 @@
 """Semantic cache false positives and model-adaptive thresholds (#77).
 
 The cache returns a stored result when a new query's embedding has cosine >= threshold
-(default 0.95) with a cached query in the same scope. This measures, per embedding model:
+(0.95 before v0.11.0) with a cached query in the same scope. This measures, per embedding model:
 
 - cosine distributions for paraphrase pairs (should hit), two kinds of hard negatives (must
   miss), and random query pairs;

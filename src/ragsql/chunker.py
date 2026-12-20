@@ -626,6 +626,7 @@ class LoadReport:
     chunks: list[TextChunk]
     skipped: list[tuple[str, str]] = field(default_factory=list)
     ignored: int = 0
+    ignored_sources: frozenset[str] = frozenset()
 
 
 def matched_doc_ids(
@@ -638,6 +639,20 @@ def matched_doc_ids(
     """The doc_ids of the files a pattern matches now, without reading them."""
     files, _ = _matched_files(pattern, base_dir, allow_outside_root, respect_gitignore)
     return [doc_id for _, _, doc_id in files]
+
+
+def matched_sync_sources(
+    pattern: str,
+    *,
+    base_dir: Path | None,
+    allow_outside_root: bool,
+    respect_gitignore: bool,
+) -> tuple[set[str], frozenset[str]]:
+    """Preview matched document IDs and excluded sources without reading file contents."""
+    files, ignored = _matched_files(
+        pattern, base_dir, allow_outside_root, respect_gitignore, allow_all_ignored=True
+    )
+    return {doc_id for _, _, doc_id in files}, frozenset(ignored)
 
 
 def ignore_rules_for(pattern: str, root: Path, respect_gitignore: bool) -> IgnoreRules | None:
@@ -679,10 +694,15 @@ def _can_escape_root(search_pattern: str, root: Path) -> bool:
 
 
 def _matched_files(
-    pattern: str, base_dir: Path | None, allow_outside_root: bool, respect_gitignore: bool = True
-) -> tuple[list[tuple[Path, str, str]], int]:
+    pattern: str,
+    base_dir: Path | None,
+    allow_outside_root: bool,
+    respect_gitignore: bool = True,
+    *,
+    allow_all_ignored: bool = False,
+) -> tuple[list[tuple[Path, str, str]], list[str]]:
     """(resolved path, stored source, doc_id) of every file the pattern matches, sorted, and
-    how many matched files the ignore rules left out."""
+    the root-relative paths of matched files the ignore rules left out."""
     root = (base_dir or Path.cwd()).resolve()
     search_pattern = pattern if Path(pattern).is_absolute() else str(root / pattern)
     # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' or '**/../..' never walks
@@ -695,14 +715,14 @@ def _matched_files(
     rules = ignore_rules_for(pattern, root, respect_gitignore)
     out = []
     seen_doc_ids: set[str] = set()
-    ignored = 0
+    ignored: list[str] = []
     for raw_path in matched:
         # Check ignore rules on the matched path BEFORE resolving symlinks so ignored
         # directories (e.g. `venv/bin/python -> /usr/bin/...`) never crash INGEST.
         rel = Path(os.path.normpath(raw_path))
         rel_text = rel.relative_to(root).as_posix() if rel.is_relative_to(root) else None
         if rules is not None and rel_text is not None and rules.is_path_ignored(rel_text):
-            ignored += 1
+            ignored.append(rel_text)
             continue
         path = Path(raw_path).resolve()
         if not allow_outside_root and not path.is_relative_to(root):
@@ -720,9 +740,9 @@ def _matched_files(
             continue
         seen_doc_ids.add(doc_id)
         out.append((path, display_source, doc_id))
-    if not out:
+    if not out and not allow_all_ignored:
         raise FileNotFoundError(
-            f"All {ignored} file(s) matching {pattern!r} are ignored by .gitignore or the "
+            f"All {len(ignored)} file(s) matching {pattern!r} are ignored by .gitignore or the "
             "default ignore list; add WITH (respect_gitignore = false) to ingest them"
         )
     return out, ignored
@@ -800,6 +820,7 @@ def load_report(
     skip_unreadable: bool = True,
     strategy: str = "size",
     prefix: str = "none",
+    allow_all_ignored: bool = False,
 ) -> LoadReport:
     """Load and chunk every file a pattern matches, as `INGEST` does (#83).
 
@@ -808,7 +829,13 @@ def load_report(
     still load. If every matched file fails, the first error is raised, so ingesting one
     bad file still fails loudly.
     """
-    files, ignored = _matched_files(pattern, base_dir, allow_outside_root, respect_gitignore)
+    files, ignored = _matched_files(
+        pattern,
+        base_dir,
+        allow_outside_root,
+        respect_gitignore,
+        allow_all_ignored=allow_all_ignored,
+    )
     doc_ids: list[str] = []
     chunks: list[TextChunk] = []
     skipped: list[tuple[str, str]] = []
@@ -848,4 +875,10 @@ def load_report(
             )
     if first_error is not None and not doc_ids:
         raise first_error
-    return LoadReport(doc_ids=doc_ids, chunks=chunks, skipped=skipped, ignored=ignored)
+    return LoadReport(
+        doc_ids=doc_ids,
+        chunks=chunks,
+        skipped=skipped,
+        ignored=len(ignored),
+        ignored_sources=frozenset(ignored),
+    )

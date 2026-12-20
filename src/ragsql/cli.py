@@ -473,6 +473,13 @@ def main(
     )
     parser.add_argument("--rerank-model", help="Override the reranker's default model.")
     parser.add_argument(
+        "--adaptive-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Skip reranking when the top retrieval score leads by 15%% "
+        "(default: enabled only for the mock reranker; requires the optimizer).",
+    )
+    parser.add_argument(
         "--watch",
         type=Path,
         metavar="DIR",
@@ -576,6 +583,7 @@ def main(
         engine = Engine(
             backend=DuckDBBackend(args.db),
             optimize=not args.no_optimize,
+            adaptive_rerank=args.adaptive_rerank,
             allow_outside_root=args.allow_outside_root,
             **providers,
         )

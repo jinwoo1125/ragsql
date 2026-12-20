@@ -173,6 +173,61 @@ def test_semantic_cache_hit_and_invalidation(tmp_path: Path) -> None:
     engine.close()
 
 
+@pytest.mark.parametrize("ask", [False, True])
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("2025년 규정", "2026년 규정"),
+        ("50만원 한도", "50억원 한도"),
+        ("ERR-4092 fix", "SEC-4092 fix"),
+        ("E1023 fix", "E1032 fix"),
+        ("set limit to -5", "set limit to +5"),
+        ("migrate from v2 to v3", "migrate from v3 to v2"),
+        ("use sync_index", "use drop_index"),
+        ("use `sync_index`", "use `drop_index`"),
+    ],
+)
+def test_semantic_cache_requires_protected_tokens_to_match(
+    tmp_path: Path, ask: bool, first: str, second: str
+) -> None:
+    class ConstantEmbedder:
+        def embed(self, texts: list[str], *, model: str | None = None) -> list[tuple[float, ...]]:
+            return [(1.0, 0.0) for _ in texts]
+
+    _create_sample_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path, embedder=ConstantEmbedder(), semantic_cache_threshold=0.8)
+    engine.execute("INGEST FROM 'sample_docs/*.md' INTO docs")
+
+    def query(text: str) -> QueryResult | AskResult:
+        sql = (
+            f"ASK '{text}' WITH CONTEXT (SELECT * FROM docs LIMIT 1)"
+            if ask
+            else f"SELECT * FROM docs WHERE content SIMILAR TO '{text}' LIMIT 1"
+        )
+        res = engine.execute(sql)
+        assert isinstance(res, (QueryResult, AskResult))
+        return res
+
+    assert query(first).cache_hit is False
+    assert query(second).cache_hit is False
+    assert query(first).cache_hit is True
+    assert query(second).cache_hit is True
+    engine.close()
+
+
+def test_semantic_cache_default_threshold_and_override() -> None:
+    from ragsql.engine import _SemanticCache
+
+    default = _SemanticCache()
+    explicit = _SemanticCache(threshold=0.95)
+    for cache in (default, explicit):
+        cache.put("docs", "select", (1.0, 0.0), "result", query="ERR-4092 repair")
+    # Cosine 0.98, with the same code, is accepted only at the explicit threshold.
+    vector = (0.98, (1 - 0.98**2) ** 0.5)
+    assert default.lookup("select", vector, query="repair ERR-4092") is None
+    assert explicit.lookup("select", vector, query="repair ERR-4092") == "result"
+
+
 def test_adaptive_rerank_skips_when_optimized_and_runs_when_unoptimized(tmp_path: Path) -> None:
     _create_sample_docs(tmp_path)
     engine = Engine(base_dir=tmp_path)
@@ -189,6 +244,42 @@ def test_adaptive_rerank_skips_when_optimized_and_runs_when_unoptimized(tmp_path
     # High top-1 margin triggers adaptive rerank skip when optimized
     assert opt_res.rerank_skipped is True
     assert unopt_res.rerank_skipped is False
+    engine.close()
+
+
+@pytest.mark.parametrize(("adaptive", "skips"), [(None, False), (True, True), (False, False)])
+def test_real_reranker_adaptive_skip_requires_opt_in(
+    tmp_path: Path, adaptive: bool | None, skips: bool
+) -> None:
+    class RecordingReranker:
+        calls = 0
+
+        def rerank(
+            self, query: str, documents: list[str], *, top_k: int, model: str | None = None
+        ) -> list[tuple[int, float]]:
+            self.calls += 1
+            return [(i, 1.0) for i in range(min(top_k, len(documents)))]
+
+    _create_sample_docs(tmp_path)
+    reranker = RecordingReranker()
+    engine = Engine(base_dir=tmp_path, reranker=reranker, adaptive_rerank=adaptive)
+    engine.execute("INGEST FROM 'sample_docs/*.md' INTO docs")
+    sql = (
+        "SELECT chunk_id FROM docs WHERE content HYBRID MATCH '연차 이월 최대 5일' "
+        "LIMIT 3 RERANK TOP 2"
+    )
+    explain = engine.execute(f"EXPLAIN {sql}")
+    assert isinstance(explain, ExplainResult)
+    assert ("adaptive_rerank" in explain.applied_rules) is skips
+    result = engine.execute(sql)
+    assert isinstance(result, QueryResult)
+    assert result.rerank_skipped is skips
+    assert reranker.calls == int(not skips)
+
+    ask = engine.execute(f"EXPLAIN ASK '연차' WITH CONTEXT ({sql})")
+    assert isinstance(ask, ExplainResult)
+    assert ("adaptive_rerank" in ask.applied_rules) is skips
+    assert ("AdaptiveRerank" in {step.name for step in ask.steps}) is skips
     engine.close()
 
 
