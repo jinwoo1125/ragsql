@@ -772,7 +772,7 @@ On 103 Korean queries over 445 chunks, the Hangul-bigram tokenizer (T0) remains 
 | T0 (default) | 0.97 | 0.88 | 0.95 | 0.87 | 23,819 |
 | T2 (Hangul bigrams only) | 0.98 | 0.90 | 0.95 | 0.87 | 19,754 |
 
-### 3. Scale Benchmark (1k / 10k / 50k chunks)
+### 3. Scale Benchmark
 
 ```bash
 uv run python benchmarks/run_scale.py            # ~1 minute, offline, mock providers
@@ -873,6 +873,22 @@ Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.exec
 
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 
+#### 500k and 1M real embeddings
+
+Apple M6, 24 GiB RAM, DuckDB 2.0.1 with six threads, and real 768-dimensional
+embeddinggemma vectors. Search timings are for unfiltered `LIMIT 10`. Recall
+uses exact DOUBLE search as the reference.
+
+| Chunks | HNSW build | Peak RSS | P50 / P95 | Recall@10 |
+| ---: | ---: | ---: | ---: | ---: |
+| 500,000 | 72.78 s | 6.50 GiB | 3.01 / 7.39 ms | 0.9967 |
+| 1,000,000 | 172.01 s | 7.29 GiB | 3.26 / 17.83 ms | 0.9967 |
+
+Experimental disk persistence shortened clean opens, but all four indexed crash
+recovery attempts aborted. RAGSQL rebuilds the HNSW index in memory after reopening.
+Use the [vector index operations guide](docs/vector-index-operations.md) for the
+scale measurements, persistence results, and manual rebuild procedure. [#75](https://github.com/jinwoo1125/ragsql/issues/75), [#86](https://github.com/jinwoo1125/ragsql/issues/86).
+
 ---
 
 ## Contributing & Issues
@@ -892,7 +908,7 @@ Contributions, bug reports, and feature ideas are very welcome!
      ```
    - Never commit API keys, `.env` files, or local database files.
 
-See [docs/spec.md](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md) for the full RAGSQL v0.1 language specification and EBNF grammar.
+See [docs/spec.md](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md) for the full RAGSQL v1.0.0 language specification and EBNF grammar.
 
 ---
 

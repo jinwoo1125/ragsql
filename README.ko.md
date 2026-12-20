@@ -769,7 +769,7 @@ Ollama 임베딩으로 기본 가중합(벡터 0.7 / BM25 0.3)과 RRF(`rrf_k = 6
 | T0 (기본값) | 0.97 | 0.88 | 0.95 | 0.87 | 23,819 |
 | T2 (한글 바이그램만) | 0.98 | 0.90 | 0.95 | 0.87 | 19,754 |
 
-### 3. 규모별 벤치마크 (Scale Benchmark: 1k / 10k / 50k 청크)
+### 3. 규모별 벤치마크
 
 ```bash
 uv run python benchmarks/run_scale.py            # 약 1분, 오프라인, mock 프로바이더
@@ -870,6 +870,22 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
+#### 실제 임베딩 50만·100만 청크
+
+Apple M6와 RAM 24 GiB에서 DuckDB 2.0.1(스레드 6개)과 768차원
+embeddinggemma를 사용했습니다. 필터 없이 `LIMIT 10`으로 시간을 재고,
+DOUBLE 정확 검색을 기준으로 Recall을 계산했습니다.
+
+| 청크 | HNSW 빌드 | 피크 RSS | P50 / P95 | Recall@10 |
+| ---: | ---: | ---: | ---: | ---: |
+| 500,000 | 72.78초 | 6.50 GiB | 3.01 / 7.39 ms | 0.9967 |
+| 1,000,000 | 172.01초 | 7.29 GiB | 3.26 / 17.83 ms | 0.9967 |
+
+실험적 디스크 영속화는 정상 재오픈 시간을 줄였지만, 인덱스를 포함한 크래시 복구
+4회가 모두 실패했습니다. RAGSQL은 파일을 다시 열면 메모리에 HNSW를 재빌드합니다.
+필터별 실측과 수동 재빌드 절차는 [벡터 인덱스 운영 가이드](docs/vector-index-operations.md)에
+정리했습니다. [#75](https://github.com/jinwoo1125/ragsql/issues/75), [#86](https://github.com/jinwoo1125/ragsql/issues/86).
+
 ---
 
 ## 기여 & 이슈
@@ -889,7 +905,7 @@ Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마�
      ```
    - API 키, `.env` 파일, 로컬 데이터베이스 파일은 절대 커밋하지 마세요.
 
-전체 RAGSQL v0.1 언어 명세와 EBNF 문법은 [docs/spec.md](docs/spec.md)를 참고하세요.
+전체 RAGSQL v1.0.0 언어 명세와 EBNF 문법은 [docs/spec.md](docs/spec.md)를 참고하세요.
 
 ---
 
