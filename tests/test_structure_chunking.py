@@ -188,3 +188,21 @@ def test_explain_analyze_shows_the_options(tmp_path: Path) -> None:
     load = next(s for s in result.steps if s.name == "LoadAndChunk")
     assert "strategy=markdown, prefix=title" in load.detail
     engine.close()
+
+
+def test_office_path_prefix_uses_heading_and_slide(tmp_path: Path) -> None:
+    from test_doc_loaders import _docx, _pptx
+
+    _docx(tmp_path / "rules.docx", [("1", "연차 휴가"), (None, "최대 5일 이월")])
+    _pptx(tmp_path / "deck.pptx", {"slide1.xml": ["요약"]}, ["slide1.xml"])
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM '*' INTO kb CHUNK BY (prefix = 'path')")
+    firsts = {
+        r["source"]: r["content"].split("\n", 1)[0]
+        for r in engine.execute("SELECT source, content FROM kb").rows
+    }
+    assert firsts == {
+        "rules.docx": "[rules.docx > 연차 휴가]",
+        "deck.pptx": "[deck.pptx > slide 1]",
+    }
+    engine.close()
