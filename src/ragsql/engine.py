@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeAlias
 
-from ragsql.ast import ColumnExpr, ScoreExpr
+from ragsql.ast import ColumnExpr, IngestStatement, ScalarValue, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
 from ragsql.chunker import is_in_root_document, load_report, matched_sync_sources
@@ -40,6 +40,7 @@ from ragsql.providers import (
     MockRerankerProvider,
     RerankerProvider,
 )
+from ragsql.tabular import frame_source, is_tabular_document, load_tabular
 
 # --- Execution Results ---
 
@@ -298,6 +299,7 @@ class Engine:
         # later INGESTs skip the probe, e.g. the folder watcher's one INGEST per file.
         self._probed: set[tuple[str, str | None]] = set()
         self._last_debug_ms: float = 0.0
+        self._dataframes: dict[str, Any] = {}
 
     def execute(
         self, sql: str, *, optimize: bool | None = None, debug: bool = False
@@ -402,6 +404,76 @@ class Engine:
 
     def close(self) -> None:
         self.backend.close()
+        self._dataframes.clear()
+
+    def register_dataframe(self, name: str, frame: Any) -> None:
+        """Bind a DataFrame to a name for SQL INGEST with format='dataframe'."""
+        frame_source(name)
+        if frame is None:
+            raise ValueError("Expected a DataFrame")
+        self._dataframes[name] = frame
+
+    def unregister_dataframe(self, name: str) -> None:
+        """Release an INGEST binding. Previously ingested rows stay in the collection."""
+        self._dataframes.pop(name, None)
+
+    def ingest_table(
+        self,
+        source: str | Path,
+        collection: str,
+        *,
+        text_col: str,
+        id_col: str | None = None,
+        metadata_cols: Sequence[str] | None = None,
+        chunk_options: dict[str, ScalarValue] | None = None,
+        embed_model: str | None = None,
+        sync: bool = False,
+        respect_gitignore: bool = True,
+    ) -> IngestResult:
+        """Ingest CSV or Parquet files using their path or a glob."""
+        plan = _tabular_ingest_plan(
+            str(source),
+            collection,
+            text_col=text_col,
+            id_col=id_col,
+            metadata_cols=metadata_cols,
+            chunk_options=chunk_options,
+            embed_model=embed_model,
+            sync=sync,
+            respect_gitignore=respect_gitignore,
+        )
+        return self._execute_ingest(plan, trace=None)
+
+    def ingest_dataframe(
+        self,
+        frame: Any,
+        collection: str,
+        *,
+        source: str,
+        text_col: str,
+        id_col: str | None = None,
+        metadata_cols: Sequence[str] | None = None,
+        chunk_options: dict[str, ScalarValue] | None = None,
+        embed_model: str | None = None,
+        sync: bool = False,
+    ) -> IngestResult:
+        """Ingest a DataFrame with a stable source name for upserts and SYNC."""
+        frame_source(source)
+        if frame is None:
+            raise ValueError("Expected a DataFrame")
+        plan = _tabular_ingest_plan(
+            source,
+            collection,
+            text_col=text_col,
+            id_col=id_col,
+            metadata_cols=metadata_cols,
+            chunk_options=chunk_options,
+            embed_model=embed_model,
+            sync=sync,
+            respect_gitignore=True,
+            format_="dataframe",
+        )
+        return self._execute_ingest(plan, trace=None, frame=frame)
 
     # --- Internal Execution ---
 
@@ -493,20 +565,33 @@ class Engine:
         plan: IngestPlan,
         *,
         trace: list[ExplainStep] | None,
+        frame: Any = None,
     ) -> IngestResult:
         t0 = time.perf_counter()
-        report = load_report(
-            plan.source,
-            size=plan.chunk_size,
-            overlap=plan.chunk_overlap,
-            base_dir=self.base_dir,
-            allow_outside_root=self.allow_outside_root,
-            respect_gitignore=plan.respect_gitignore,
-            strategy=plan.chunk_strategy,
-            prefix=plan.chunk_prefix,
-            allow_all_ignored=plan.sync,
-        )
+        table_sources: frozenset[str] = frozenset()
+        if plan.tabular is not None:
+            if plan.tabular.format == "dataframe" and frame is None:
+                frame = self._dataframes.get(plan.source)
+            report, table_sources = load_tabular(
+                plan,
+                base_dir=self.base_dir,
+                allow_outside_root=self.allow_outside_root,
+                frame=frame,
+            )
+        else:
+            report = load_report(
+                plan.source,
+                size=plan.chunk_size,
+                overlap=plan.chunk_overlap,
+                base_dir=self.base_dir,
+                allow_outside_root=self.allow_outside_root,
+                respect_gitignore=plan.respect_gitignore,
+                strategy=plan.chunk_strategy,
+                prefix=plan.chunk_prefix,
+                allow_all_ignored=plan.sync,
+            )
         doc_ids, text_chunks = report.doc_ids, report.chunks
+        files_loaded = len(table_sources) if plan.tabular is not None else len(doc_ids)
         if trace is not None:
             left_out = ""
             if plan.chunk_strategy != "size":
@@ -519,7 +604,7 @@ class Engine:
                 left_out += f", skipped={len(report.skipped)}"
             trace.append(
                 ExplainStep(
-                    name="LoadAndChunk",
+                    name="LoadRowsAndChunk" if plan.tabular is not None else "LoadAndChunk",
                     detail=f"source={plan.source!r}, size={plan.chunk_size}, "
                     f"overlap={plan.chunk_overlap}{left_out}",
                     duration_ms=_elapsed_ms(t0),
@@ -531,7 +616,7 @@ class Engine:
         pruned: list[tuple[str, str]] = []
         if plan.sync:
             t_prune = time.perf_counter()
-            pruned = self._sync_targets(plan, set(doc_ids), report.ignored_sources)
+            pruned = self._sync_targets(plan, set(doc_ids), report.ignored_sources, table_sources)
             if trace is not None:
                 trace.append(
                     ExplainStep(
@@ -603,7 +688,7 @@ class Engine:
 
         return IngestResult(
             collection=plan.collection,
-            files_loaded=len(doc_ids),
+            files_loaded=files_loaded,
             chunks_inserted=inserted,
             embed_model=embed_model,
             documents_pruned=len(pruned),
@@ -653,7 +738,11 @@ class Engine:
         return [vectors[t] for t in texts], reused, len(fresh)
 
     def _sync_targets(
-        self, plan: IngestPlan, found: set[str], ignored_sources: frozenset[str]
+        self,
+        plan: IngestPlan,
+        found: set[str],
+        ignored_sources: frozenset[str],
+        table_sources: frozenset[str] = frozenset(),
     ) -> list[tuple[str, str]]:
         """SYNC: (doc_id, source) of stored documents under the pattern that are gone or ignored.
 
@@ -667,17 +756,31 @@ class Engine:
                 f"{type(self.backend).__name__} does not support INGEST ... SYNC "
                 "(it has no list_documents method)"
             )
+        if plan.tabular is not None and plan.tabular.format == "dataframe":
+            source = frame_source(plan.source)
+            return [
+                (doc_id, original)
+                for doc_id, original in list_documents(plan.collection)
+                if original == source
+                and doc_id not in found
+                and is_tabular_document(doc_id, source, dataframe=True)
+            ]
         root = (self.base_dir or Path.cwd()).resolve()
         pattern = relative_pattern(plan.source, root)
         if pattern is None:
             return []
+        is_scoped = is_tabular_document if plan.tabular is not None else is_in_root_document
         return [
             (doc_id, source)
             for doc_id, source in list_documents(plan.collection)
             if doc_id not in found
             and source_matches(pattern, source)
-            and is_in_root_document(doc_id, source)
-            and (source in ignored_sources or _confirmed_deleted(root, source))
+            and is_scoped(doc_id, source)
+            and (
+                source in table_sources
+                or source in ignored_sources
+                or _confirmed_deleted(root, source)
+            )
         ]
 
     def _check_collection_exists(self, collection: str) -> None:
@@ -1116,7 +1219,7 @@ class Engine:
 
         if not plan.analyze:
             planned_steps = _describe_planned_steps(inner)
-            if isinstance(inner, IngestPlan) and inner.sync:
+            if isinstance(inner, IngestPlan) and inner.sync and inner.tabular is None:
                 # Preview what SYNC would prune: globbing only, nothing is read or written.
                 found, ignored = matched_sync_sources(
                     inner.source,
@@ -1189,6 +1292,49 @@ class Engine:
 
 
 # --- Helpers ---
+
+
+def _tabular_ingest_plan(
+    source: str,
+    collection: str,
+    *,
+    text_col: str,
+    id_col: str | None,
+    metadata_cols: Sequence[str] | None,
+    chunk_options: dict[str, ScalarValue] | None,
+    embed_model: str | None,
+    sync: bool,
+    respect_gitignore: bool,
+    format_: str | None = None,
+) -> IngestPlan:
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", collection):
+        raise PlanError(f"Invalid collection name {collection!r}")
+    options: dict[str, ScalarValue] = {"text_col": text_col, "respect_gitignore": respect_gitignore}
+    if id_col is not None:
+        options["id_col"] = id_col
+    if format_ is not None:
+        options["format"] = format_
+    plan = build_plan(
+        IngestStatement(
+            source=source,
+            collection=collection,
+            chunk_options=chunk_options or {},
+            embed_model=embed_model,
+            sync=sync,
+            options=options,
+        )
+    )
+    assert isinstance(plan, IngestPlan) and plan.tabular is not None
+    if metadata_cols is None:
+        return plan
+    if isinstance(metadata_cols, str) or any(
+        not isinstance(col, str) or not col.strip() for col in metadata_cols
+    ):
+        raise PlanError("metadata_cols must be a sequence of column names")
+    cols = tuple(metadata_cols)
+    if len(set(cols)) != len(cols):
+        raise PlanError("metadata_cols must name distinct columns")
+    return replace(plan, tabular=replace(plan.tabular, metadata_cols=cols))
 
 
 def _hit_identity(hit: SearchHit) -> tuple[str | None, str]:
@@ -1418,11 +1564,20 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
     if isinstance(plan, IngestPlan):
         return [
             ExplainStep(
-                name="LoadAndChunk",
+                name="LoadRowsAndChunk" if plan.tabular is not None else "LoadAndChunk",
                 detail=f"source={plan.source!r}, size={plan.chunk_size}, "
                 f"overlap={plan.chunk_overlap}",
             ),
-            *([ExplainStep(name="Prune", detail="")] if plan.sync else []),
+            *(
+                [
+                    ExplainStep(
+                        name="Prune",
+                        detail="Synchronize rows within the tabular source" if plan.tabular else "",
+                    )
+                ]
+                if plan.sync
+                else []
+            ),
             ExplainStep(name="EmbedChunks", detail=f"model={plan.embed_model or 'default'}"),
             ExplainStep(name="UpsertChunks", detail=f"collection={plan.collection}"),
         ]

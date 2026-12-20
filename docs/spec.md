@@ -44,7 +44,7 @@ INTO <collection>
 [CHUNK BY (size = <int>, overlap = <int>)]
 [EMBED USING '<model>']
 [WITH METADATA (<key> = <literal>, ...)]
-[WITH (respect_gitignore = <bool>)]
+[WITH (<key> = <literal>, ...)]
 [SYNC];
 ```
 
@@ -78,6 +78,22 @@ EXPLAIN INGEST FROM 'docs/**/*.md' INTO kb SYNC;   -- 지울 문서 미리 보�
 * 패턴에 맞는 파일이 하나도 없으면 `SYNC`가 있어도 지금처럼 에러를 내고 아무것도 지우지 않는다. 오타나 분리된 외장 디스크 때문에 컬렉션이 통째로 비는 일을 막기 위해서다. 정말 전부 지우려면 `DELETE FROM kb WHERE source LIKE 'docs/%'`(3.6)를 쓴다.
 * `list_documents`가 없는 사용자 정의 백엔드에서 `SYNC`를 쓰면 `NotImplementedError`가 난다(`SYNC` 없는 적재는 그대로 동작한다).
 * 결과의 `documents_pruned`에 정리한 문서 수가 담긴다. `EXPLAIN`/`EXPLAIN ANALYZE`에는 `Prune` 단계(정리할 문서 수와 최대 10개의 `source`)가 나온다. 시맨틱 캐시는 다른 적재처럼 무효화된다.
+
+#### CSV · Parquet · DataFrame
+
+```sql
+INGEST FROM 'reports/*.parquet' INTO reports
+CHUNK BY (size = 800, overlap = 80)
+WITH (text_col = 'body', id_col = 'report_id', metadata_cols = 'team,year')
+SYNC;
+```
+
+* `text_col`을 지정하면 표 형식 적재가 켜진다. `.csv`(헤더 포함)와 `.parquet`는 확장자로 판단한다. `format = 'csv' | 'parquet'`로 명시할 수 있다. Python에서는 `Engine.ingest_table(path, collection, text_col=...)`을 사용한다.
+* `text_col`의 짧은 텍스트는 행당 한 청크가 된다. 긴 텍스트는 같은 `CHUNK BY` 크기, 겹침, Markdown 전략과 접두사 규칙으로 나눈다. 빈 문자열이나 NULL은 청크를 만들지 않는다.
+* `id_col`의 비어 있지 않은 문자열 또는 정수는 파일 내에서 유일해야 한다. 문서 ID는 `source::id`이고 같은 ID를 다시 적재하면 기존 청크가 교체된다. `id_col`이 없으면 원본 순서에 따라 0부터 `source#row=<i>`를 사용한다. ID 구분자인 `%`, `:`, `#`가 파일 경로에 들어가면 문서 ID에서 퍼센트 인코딩한다.
+* 텍스트와 ID를 뺀 열은 기본으로 메타데이터가 된다. `metadata_cols = 'team,year'`로 선택하거나 빈 문자열로 제외할 수 있다. Python API의 `metadata_cols`에는 열 이름 시퀀스를 준다. NULL 값은 생략하고 날짜와 시간은 문자열로 저장한다. `WITH METADATA`의 값이 우선한다.
+* `SYNC`는 현재 스냅샷에서 빠진 행과 같은 패턴 안에서 삭제되거나 제외된 파일의 표 형식 행을 제거한다. 일반 문서 경로로 적재한 문서와 범위 밖 파일은 남는다. Python API는 `sync=True`를 사용한다. 표 형식 `EXPLAIN INGEST ... SYNC`는 정리 범위를 설명하고, 실제 정리 행 수는 `EXPLAIN ANALYZE`가 보여 준다.
+* Python의 `Engine.ingest_dataframe(frame, collection, source='products', text_col=...)`에서 `source`는 스냅샷을 식별하는 이름이다. `Engine.register_dataframe('products', frame)`으로 등록하면 SQL에서 `INGEST FROM 'products' INTO kb WITH (format = 'dataframe', text_col = 'body')`로 읽을 수 있다. DataFrame의 `source`는 `dataframe:products`로 표시되며, 이 이름을 공유하는 Python과 SQL 적재는 같은 행을 갱신한다.
 
 ### 3.2 `SELECT` — 필터링 · 검색 · 리랭킹
 메타데이터 필터링과 의미/키워드 검색, 리랭킹을 결합해 청크를 조회한다.
