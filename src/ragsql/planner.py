@@ -49,6 +49,14 @@ class PlanError(ValueError):
 
 
 @dataclass(frozen=True)
+class TabularOptions:
+    text_col: str
+    id_col: str | None = None
+    metadata_cols: tuple[str, ...] | None = None
+    format: str | None = None
+
+
+@dataclass(frozen=True)
 class IngestPlan:
     source: str
     collection: str
@@ -60,6 +68,7 @@ class IngestPlan:
     respect_gitignore: bool = True  # WITH (respect_gitignore = false) reads ignored files (#83)
     chunk_strategy: str = "size"  # CHUNK BY (strategy = 'markdown') splits at headings (#80)
     chunk_prefix: str = "none"  # CHUNK BY (prefix = 'title' | 'path') (#80)
+    tabular: TabularOptions | None = None
 
 
 @dataclass(frozen=True)
@@ -192,7 +201,13 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         raise PlanError(
             f"CHUNK BY prefix must be one of {', '.join(map(repr, CHUNK_PREFIXES))}, got {prefix!r}"
         )
-    unknown = set(stmt.options) - {"respect_gitignore"}
+    unknown = set(stmt.options) - {
+        "respect_gitignore",
+        "text_col",
+        "id_col",
+        "metadata_cols",
+        "format",
+    }
     if unknown:
         raise PlanError(f"Unknown INGEST WITH option(s): {', '.join(sorted(unknown))}")
     respect_gitignore = stmt.options.get("respect_gitignore", True)
@@ -209,7 +224,36 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         respect_gitignore=respect_gitignore,
         chunk_strategy=str(strategy),
         chunk_prefix=str(prefix),
+        tabular=_plan_tabular(stmt.options),
     )
+
+
+def _plan_tabular(options: dict[str, ScalarValue]) -> TabularOptions | None:
+    tabular_keys = options.keys() & {"text_col", "id_col", "metadata_cols", "format"}
+    if not tabular_keys:
+        return None
+    text_col = options.get("text_col")
+    if not isinstance(text_col, str) or not text_col.strip():
+        raise PlanError("Tabular INGEST requires a non-empty text_col string")
+    id_col = options.get("id_col")
+    if id_col is not None and (not isinstance(id_col, str) or not id_col.strip()):
+        raise PlanError("id_col must be a non-empty string")
+    if id_col == text_col:
+        raise PlanError("text_col and id_col must name different columns")
+    metadata = options.get("metadata_cols")
+    if metadata is not None and not isinstance(metadata, str):
+        raise PlanError("metadata_cols must be a comma-separated string")
+    metadata_cols = None
+    if metadata is not None:
+        metadata_cols = (
+            tuple(col.strip() for col in metadata.split(",")) if metadata.strip() else ()
+        )
+        if any(not col for col in metadata_cols) or len(set(metadata_cols)) != len(metadata_cols):
+            raise PlanError("metadata_cols must name distinct columns")
+    format_ = options.get("format")
+    if format_ is not None and format_ not in ("csv", "parquet", "dataframe"):
+        raise PlanError("format must be 'csv', 'parquet', or 'dataframe'")
+    return TabularOptions(text_col, id_col, metadata_cols, format_)
 
 
 def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: bool) -> SelectPlan:
