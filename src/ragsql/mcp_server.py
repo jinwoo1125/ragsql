@@ -18,7 +18,8 @@ Execute one RAGSQL statement against the local RAG knowledge base and return the
 
 RAGSQL is SQL extended for retrieval-augmented generation. One statement per call:
 
-- INGEST FROM '<glob>' INTO <collection> [CHUNK BY (size = 500, overlap = 50)]
+- INGEST FROM '<glob>' INTO <collection> [CHUNK BY (size = 500, overlap = 50,
+  strategy = 'markdown', prefix = 'title' | 'path')]
   [WITH METADATA (key = 'value', ...)] [WITH (respect_gitignore = false)] [SYNC]
   Paths resolve against the server's working directory and must stay inside it
   (absolute paths, '..' and symlinks leading outside it are rejected).

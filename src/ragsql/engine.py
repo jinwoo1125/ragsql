@@ -440,10 +440,16 @@ class Engine:
             base_dir=self.base_dir,
             allow_outside_root=self.allow_outside_root,
             respect_gitignore=plan.respect_gitignore,
+            strategy=plan.chunk_strategy,
+            prefix=plan.chunk_prefix,
         )
         doc_ids, text_chunks = report.doc_ids, report.chunks
         if trace is not None:
             left_out = ""
+            if plan.chunk_strategy != "size":
+                left_out += f", strategy={plan.chunk_strategy}"
+            if plan.chunk_prefix != "none":
+                left_out += f", prefix={plan.chunk_prefix}"
             if report.ignored:
                 left_out += f", ignored={report.ignored}"
             if report.skipped:
