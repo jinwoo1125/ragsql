@@ -199,10 +199,22 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
         return _format_table(result.columns, str_rows) + footer
 
     if isinstance(result, AskResult):
+        heading = (
+            "ASK abstained"
+            if result.abstained
+            else f"Answer ({result.model}" + (", cache_hit" if result.cache_hit else "") + "):"
+        )
         lines = [
-            f"Answer ({result.model}" + (", cache_hit" if result.cache_hit else "") + "):",
+            heading,
             f"  {result.answer}",
         ]
+        if result.abstain_below is not None:
+            score = (
+                f"{result.context_confidence:.4f}"
+                if result.context_confidence is not None
+                else "none"
+            )
+            lines.append(f"  Context cosine {score} (minimum {result.abstain_below})")
         if result.citations:
             lines.append("\nCitations:")
             cit_rows = [(c.chunk_id, c.source, f"{c.score:.4f}") for c in result.citations]

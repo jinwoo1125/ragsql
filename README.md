@@ -212,6 +212,20 @@ LIMIT 10;
 
 Attach one exclusion to a positive `SIMILAR TO` with `AND`. A chunk qualifies when its positive cosine exceeds its negative cosine by more than `delta`. Results rank by the positive score. The default margin is `0.0`. append `(delta = 0.05)` to the exclusion to tighten it. Indexed searches use an exact scan if over-fetch returns too few eligible chunks. `EXPLAIN ANALYZE` shows the path taken, and Python's `debug=True` includes the exclusion score and margin.
 
+### Opt-in ASK abstention
+
+```sql
+ASK 'How do I report a lost laptop?'
+WITH CONTEXT (
+    SELECT content FROM kb WHERE content SIMILAR TO 'lost laptop reporting' LIMIT 10
+)
+ABSTAIN BELOW 0.6 WITH CITATIONS;
+```
+
+The threshold is an example. Calibrate it for your embedding model and collection. The gate reads the best retrieved cosine before reranking. An empty context or a score below the threshold skips reranking and LLM generation and returns a short abstention message without citations. A score equal to the threshold passes. Gated requests bypass the semantic cache. With an HNSW index, confidence reflects the candidates the index returned.
+
+In Python, pass the threshold in SQL or call `engine.execute(ask_sql, abstain_below=0.6)` with an `ASK` that leaves the SQL clause out. The result includes `abstained`, `context_confidence` and `abstain_below`. `EXPLAIN ANALYZE` reports the decision as `AskAbstentionGate`.
+
 ### Async execution
 
 `AsyncEngine` accepts the same constructor options as `Engine`, or an existing engine.

@@ -211,6 +211,20 @@ LIMIT 10;
 
 `SIMILAR TO`에 배제어 하나를 `AND`로 결합합니다. 긍정 질의와 배제어에 대한 코사인 유사도의 차이가 `delta`를 초과하는 청크만 남기고 긍정 점수로 정렬합니다. 기본값은 `0.0`이며, 배제어 뒤에 `(delta = 0.05)`를 적으면 마진을 높일 수 있습니다. 인덱스에서 후보가 부족하면 정확 스캔을 사용합니다. `EXPLAIN ANALYZE`는 실제 검색 경로를, Python의 `debug=True`는 배제 점수와 마진을 함께 보여 줍니다.
 
+### ASK 무응답 게이트
+
+```sql
+ASK '노트북을 분실하면 어디에 신고하나요?'
+WITH CONTEXT (
+    SELECT content FROM kb WHERE content SIMILAR TO '노트북 분실 신고' LIMIT 10
+)
+ABSTAIN BELOW 0.6 WITH CITATIONS;
+```
+
+`0.6`은 예시입니다. 사용하는 임베딩 모델과 컬렉션에 맞춰 임계값을 보정하세요. 게이트는 리랭킹 전 검색 후보의 최고 코사인을 확인합니다. 컨텍스트가 비었거나 점수가 임계값 미만이면 리랭킹과 LLM 호출을 건너뛰고 인용 없이 무응답 메시지를 반환합니다. 점수가 임계값과 같으면 통과합니다. 게이트를 켠 요청은 시맨틱 캐시를 우회합니다. HNSW 인덱스를 쓰면 검색된 후보 안에서 최고 점수를 구합니다.
+
+Python에서는 SQL 절을 지정하거나, SQL 절을 생략하고 `engine.execute(ask_sql, abstain_below=0.6)`을 호출합니다. 결과에서 `abstained`, `context_confidence`, `abstain_below`를 확인할 수 있습니다. `EXPLAIN ANALYZE`에는 `AskAbstentionGate` 단계로 결정이 표시됩니다.
+
 ### 비동기 실행
 
 `AsyncEngine`에는 `Engine`과 같은 생성 옵션이나 기존 엔진을 넘길 수 있습니다.
