@@ -9,6 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write  # PyPI Trusted Publishing (OIDC)
     steps:
       - uses: actions/checkout@v7
@@ -17,7 +18,14 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.2
 
       - name: Check tag matches package version
-        run: test "${GITHUB_REF_NAME#v}" = "$(uv version --short)"
+        run: |
+          version=$(uv run --extra dev python -c 'from importlib.metadata import version; print(version("ragsql"))')
+          test "${GITHUB_REF_NAME#v}" = "$version"
+
+      - name: Run tests before publishing
+        env:
+          RAGSQL_REQUIRE_VSS: "1"
+        run: uv run --extra dev pytest
 
       - name: Build wheel and sdist
         run: uv build

@@ -73,6 +73,10 @@ def _search_terms(plan: Plan) -> list[str]:
 def _json_value(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
     return str(value)
 
 
@@ -161,8 +165,11 @@ class UIApp:
         if a["type"] == b["type"] == "rows":
             ranks_a = _ranks(a)
             ranks_b = _ranks(b)
-            for chunk_id in {*ranks_a, *ranks_b}:
-                moves[chunk_id] = {"left": ranks_a.get(chunk_id), "right": ranks_b.get(chunk_id)}
+            if (ranks_a or "chunk_id" in a["columns"]) and (ranks_b or "chunk_id" in b["columns"]):
+                moves = {
+                    chunk_id: {"left": ranks_a.get(chunk_id), "right": ranks_b.get(chunk_id)}
+                    for chunk_id in ranks_a.keys() | ranks_b.keys()
+                }
         return {"left": a, "right": b, "ranks": moves}
 
     def info(self) -> dict[str, Any]:
@@ -223,7 +230,9 @@ def _dumps(payload: Any) -> bytes:
 
 
 def _allowed_hosts(port: int) -> set[str]:
-    return {f"{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
+    hosts = {"127.0.0.1", "localhost", "[::1]"}
+    explicit = {f"{host}:{port}" for host in hosts}
+    return explicit | hosts if port in (80, 443) else explicit
 
 
 class _UIServer(ThreadingHTTPServer):
@@ -251,7 +260,7 @@ def make_server(app: UIApp, port: int = 8765) -> ThreadingHTTPServer:
             bound = self.server.server_address[1]
             path = self.path.split("?")[0]
             headers = {k.lower(): v for k, v in self.headers.items()}
-            if headers.get("host", "") not in _allowed_hosts(bound):
+            if headers.get("host", "").lower() not in _allowed_hosts(bound):
                 status, ctype, body = (
                     HTTPStatus.FORBIDDEN,
                     "application/json",

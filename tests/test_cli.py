@@ -147,3 +147,34 @@ def test_repl_waits_for_semicolon_outside_quotes(monkeypatch: pytest.MonkeyPatch
     assert err.getvalue() == ""
     assert "chunk_id" in out.getvalue()
     assert "| kb         | 4      |" in out.getvalue()
+
+
+def test_repl_executes_unterminated_statement_at_eof() -> None:
+    from io import StringIO
+
+    from ragsql import Engine
+    from ragsql.cli import run_repl
+
+    out, err = StringIO(), StringIO()
+    engine = Engine()
+    try:
+        assert run_repl(engine, StringIO("SHOW COLLECTIONS"), out, err) == 0
+        assert "(0 rows)" in out.getvalue()
+        assert not err.getvalue()
+    finally:
+        engine.close()
+
+
+def test_cli_reports_database_open_failure(tmp_path, capsys) -> None:
+    from ragsql.cli import main
+
+    assert main(["--db", str(tmp_path), "-c", "SHOW COLLECTIONS"]) == 1
+    assert capsys.readouterr().err.startswith("Error:")
+
+
+def test_table_pads_using_cjk_display_width() -> None:
+    from ragsql.cli import _format_table
+
+    table = _format_table(["name", "value"], [["한글", "1"], ["a", "2"]])
+    assert "| 한글 | 1     |" in table
+    assert "| a    | 2     |" in table

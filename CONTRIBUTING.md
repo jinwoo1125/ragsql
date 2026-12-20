@@ -27,6 +27,7 @@ Run tests and linter:
 ```bash
 uv run pytest
 uv run ruff check .
+uv run ruff format --check .
 ```
 
 ---
@@ -40,6 +41,7 @@ uv run ruff check .
 4. Make sure every check passes before opening your PR:
    - `uv run pytest`
    - `uv run ruff check .`
+   - `uv run ruff format --check .`
 5. **Security & Privacy**:
    - Never commit API keys, tokens, `.env` files, `.duckdb` database files, or local absolute paths.
 

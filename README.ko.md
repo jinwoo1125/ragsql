@@ -210,6 +210,8 @@ local_engine = Engine(
 
 `--provider local`은 [fastembed](https://github.com/qdrant/fastembed)(ONNX Runtime, PyTorch 없음)로 프로세스 안에서 임베딩합니다. Ollama 서버도 API 키도 필요 없습니다. `ASK`용 LLM은 오프라인 mock 그대로입니다.
 
+로컬 extra를 설치하려면 Python 버전과 플랫폼에 맞는 ONNX Runtime wheel이 필요합니다. CI 데모는 Python 3.12를 사용합니다. Intel macOS에서는 [ONNX Runtime 1.23.2 wheel 목록](https://pypi.org/project/onnxruntime/1.23.2/#files)과 fastembed의 버전 요구사항을 확인하세요.
+
 ```bash
 pip install "ragsql[local]"
 ragsql --provider local -c "INGEST FROM 'docs/*.md' INTO kb; SELECT source FROM kb WHERE content SIMILAR TO '연차는 며칠까지 이월되나요' LIMIT 3;"
@@ -453,7 +455,8 @@ RERANK TOP 2;
 ```text
 === EXPLAIN ANALYZE (optimizer=ON) ===
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND (json_extract_string(metadata, '$.category') COLLATE "binary") = ?)
+Backend path:  single scan (rows=4 <= 500)
 Steps:
   1. SemanticCacheLookup: MISS [0.001 ms]
   2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.111 ms]
@@ -463,7 +466,7 @@ Steps:
 Total Time: 1.117 ms
 ```
 
-`Backend SQL`에는 첫 번째 문장만 표시됩니다. `KEYWORD MATCH` / `HYBRID MATCH`는 `chunk_id`, 코사인 점수, 토큰 수만 스캔해 Python에서 점수를 매긴 뒤, 상위 결과의 전체 행(본문, 메타데이터)만 따로 가져옵니다(지연 구체화, #44).
+이 데모는 4개 행을 한 번에 스캔합니다. 더 큰 컬렉션에서는 지연 구체화 경로를 사용해 상위 후보의 전체 행만 가져올 수 있습니다(#44).
 
 `EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`입니다.
 
@@ -474,7 +477,8 @@ uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXP
 ```text
 === EXPLAIN (optimizer=ON) ===
 Applied Rules: semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, bm25_len FROM "col_company_docs"
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, bm25_len FROM "col_company_docs"
+Backend path:  single scan (rows=4 <= 500)
 Steps:
   1. SemanticCacheLookup: exact query match
   2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
@@ -725,6 +729,7 @@ Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마�
      uv sync --extra dev
      uv run pytest
      uv run ruff check .
+     uv run ruff format --check .
      ```
    - API 키, `.env` 파일, 로컬 데이터베이스 파일은 절대 커밋하지 마세요.
 

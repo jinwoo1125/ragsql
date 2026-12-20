@@ -41,7 +41,33 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} ruff format --check .
 
       - name: Run tests
+        env:
+          RAGSQL_REQUIRE_VSS: "1"
         run: uv run --python ${{ matrix.python-version }} pytest
+
+  offline-package:
+    name: offline package smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Prepare build and runtime dependencies
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 "$RUNNER_TEMP/build-venv"
+          uv pip install --python "$RUNNER_TEMP/build-venv" hatchling
+          uv venv --python 3.12 "$RUNNER_TEMP/smoke-venv"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv" -r pyproject.toml
+      - name: Build sdist and wheel with networking disabled in uv
+        env:
+          VIRTUAL_ENV: ${{ runner.temp }}/build-venv
+        run: uv build --offline --no-build-isolation
+      - name: Install and run the mock demo outside the checkout
+        run: |
+          uv pip install --offline --python "$RUNNER_TEMP/smoke-venv" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke-venv/bin/ragsql" demo --provider mock > demo.txt
+          grep -Fq '[Mock Answer]' demo.txt
 
   # Reference only (#81): a real fastembed model, so it depends on the Hugging Face Hub being
   # reachable. continue-on-error keeps a download outage from failing the PR.

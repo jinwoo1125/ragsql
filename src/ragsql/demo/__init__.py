@@ -8,6 +8,7 @@ from typing import Any, TextIO
 
 from ragsql.engine import Engine, QueryResult
 from ragsql.parser import quote_sql_string
+from ragsql.providers.mock import MockEmbeddingProvider, MockLLMProvider
 
 DOCS_DIR = Path(__file__).parent / "docs"
 COLLECTION = "demo_handbook"
@@ -56,7 +57,7 @@ def run_demo(engine: Engine, embedder_label: str, *, local: bool, out: TextIO) -
 
     started = time.perf_counter()
     say(f"RAGSQL demo  (embeddings: {embedder_label})")
-    if not local:
+    if isinstance(engine.embedder, MockEmbeddingProvider):
         say(
             "  Note: the mock embedder hashes words, so it cannot match meaning. For real\n"
             '  semantic search run: pip install "ragsql[local]"  and then  ragsql demo'
@@ -92,7 +93,8 @@ def run_demo(engine: Engine, embedder_label: str, *, local: bool, out: TextIO) -
     say(format_result(engine.execute(f"EXPLAIN ANALYZE {HYBRID_SQL}")))
     say()
 
-    say("4) ASK answers from the retrieved chunks, with citations (offline mock LLM)")
+    llm_label = " (offline mock LLM)" if isinstance(engine.llm, MockLLMProvider) else ""
+    say(f"4) ASK answers from the retrieved chunks, with citations{llm_label}")
     say(format_result(engine.execute(ASK_SQL)))
     say()
 

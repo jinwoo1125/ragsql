@@ -23,9 +23,9 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = context.payload.issue.number;
             const cmdBody = context.payload.comment.body.trim();
-            const matchId = cmdBody.match(/^\/approve(?:\s+(\d+))?$/);
+            const matchId = cmdBody.match(/^\/approve\s+(\d+)$/);
             if (!matchId) {
-              core.info('Comment does not match /approve [comment_id]. Skipping.');
+              core.info('Comment does not match /approve <comment_id>. Skipping.');
               return;
             }
 
@@ -36,21 +36,8 @@ jobs:
               per_page: 100,
             });
 
-            let target;
-            if (matchId[1]) {
-              const wantedId = Number(matchId[1]);
-              target = comments.find((c) => c.id === wantedId);
-            } else {
-              // Pick the most recent non-command comment before this /approve comment
-              target = [...comments]
-                .reverse()
-                .find(
-                  (c) =>
-                    c.id < context.payload.comment.id &&
-                    !c.body.trim().startsWith('/approve') &&
-                    c.user.type !== 'Bot'
-                );
-            }
+            const wantedId = Number(matchId[1]);
+            const target = comments.find((c) => c.id === wantedId);
 
             if (!target) {
               await github.rest.issues.createComment({
@@ -63,7 +50,8 @@ jobs:
             }
 
             const text = target.body;
-            const clean = (s) => s.replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
+            const clean = (s) => s.replace(/\s+/g, ' ').trim()
+              .replace(/[&@<>\[\]|`*_!~\\]/g, (char) => '&#' + char.charCodeAt(0) + ';');
 
             const modelMatch = text.match(/\*\*Provider\s*\/\s*Model\*\*\s*:\s*(.+)/i);
             const hwMatch = text.match(/\*\*Hardware\s*\/\s*OS\*\*\s*:\s*(.+)/i);
@@ -90,7 +78,7 @@ jobs:
               return;
             }
 
-            const row = `| ${clean(modelMatch[1])} | ${clean(hwMatch[1])} | ${hybridMatch[1]} | ${hybridMatch[2]} | ${coldMatch[1]} | ${warmMatch[1]} | @${target.user.login} |`;
+            const row = `| ${clean(modelMatch[1])} | ${clean(hwMatch[1])} | ${hybridMatch[1]} | ${hybridMatch[2]} | ${coldMatch[1]} | ${warmMatch[1]} | ${clean('@' + target.user.login)} |`;
 
             const { data: issue } = await github.rest.issues.get({
               owner,
@@ -98,13 +86,20 @@ jobs:
               issue_number,
             });
 
-            let body = issue.body || '';
+            const marker = '<!-- leaderboard-end -->';
             const placeholder = '| *(waiting for first community submission!)* | | | | | | |';
-            if (body.includes(placeholder)) {
-              body = body.replace(placeholder, row);
-            } else {
-              body = `${body.trimEnd()}\n${row}\n`;
+            const original = issue.body || '';
+            const marked = original.includes(marker)
+              ? original.replace(placeholder + '\n', '')
+              : original.replace(
+                  /(^### Community Leaderboard\r?\n(?:\|[^\r\n]*\r?\n)*\|[^\r\n]*)(?=\r?$)/m,
+                  (table) => table.replace(placeholder, '').trimEnd() + '\n' + marker
+                );
+            if (!marked.includes(marker)) {
+              core.setFailed('Add the leaderboard-end marker after the last table row.');
+              return;
             }
+            const body = marked.replace(marker, () => row + '\n' + marker);
 
             await github.rest.issues.update({
               owner,

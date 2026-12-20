@@ -7,6 +7,7 @@ in sync, and the exact path everywhere the index does not apply.
 
 from __future__ import annotations
 
+import os
 import random
 from pathlib import Path
 
@@ -33,6 +34,8 @@ def _vss_available() -> bool:
             con.execute("LOAD vss")
         return True
     except duckdb.Error:
+        if os.environ.get("RAGSQL_REQUIRE_VSS") == "1":
+            raise
         return False
     finally:
         con.close()

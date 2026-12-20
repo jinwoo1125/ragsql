@@ -97,7 +97,8 @@ class MockLLMProvider:
         model: str | None = None,
     ) -> str:
         _ = model
-        if not contexts:
+        first = next((context.strip() for context in contexts if context.strip()), "")
+        if not first:
             return f"관련 문서를 찾지 못했습니다: {question}"
-        lead = contexts[0].strip().splitlines()[0]
+        lead = first.splitlines()[0]
         return f"[Mock Answer] {lead}"

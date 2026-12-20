@@ -428,11 +428,15 @@ def test_provider_response_schema_validation(monkeypatch: pytest.MonkeyPatch) ->
         reranker.rerank("q", ["a"], top_k=1)
 
 
-def test_engine_routes_rerank_model_to_http_reranker(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_engine_routes_rerank_model_to_http_reranker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from ragsql import Engine
     from ragsql.providers import HTTPRerankerProvider
 
+    monkeypatch.chdir(tmp_path)
     engine = Engine(
+        base_dir=Path(__file__).resolve().parents[1],
         reranker=HTTPRerankerProvider(base_url="http://localhost:9/v1", default_model="m-def"),
         optimize=False,  # no adaptive skip, no cache: every query calls the reranker
     )
@@ -447,3 +451,66 @@ def test_engine_routes_rerank_model_to_http_reranker(monkeypatch: pytest.MonkeyP
     engine.execute(f"{base} RERANK BY 'm-x' TOP 2")
     assert [c[1]["model"] for c in calls] == ["m-def", "m-x"]
     assert [row["score"] for row in res.rows] == [0.8, 0.2]
+
+
+def test_ui_demo_reports_ingest_failure(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from ragsql import Engine
+    from ragsql.cli import main
+
+    execute = Engine.execute
+
+    def fail_ingest(self, sql, **kwargs):
+        if sql.startswith("INGEST"):
+            raise OSError("demo corpus unavailable")
+        return execute(self, sql, **kwargs)
+
+    monkeypatch.setattr(Engine, "execute", fail_ingest)
+    assert main(["--provider", "mock", "ui", "--demo"]) == 1
+    assert capsys.readouterr().err == "Error: demo corpus unavailable\n"
+
+
+def test_cli_suggests_mcp_extra_when_missing(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import builtins
+
+    from ragsql.cli import main
+
+    real_import = builtins.__import__
+
+    def without_mcp(name, *args, **kwargs):
+        if name == "ragsql.mcp_server":
+            raise ModuleNotFoundError("No module named 'mcp'", name="mcp")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_mcp)
+    assert main(["mcp"]) == 1
+    assert 'pip install "ragsql[mcp]"' in capsys.readouterr().err
+
+
+def test_mock_llm_skips_blank_context() -> None:
+    from ragsql.providers import MockLLMProvider
+
+    llm = MockLLMProvider()
+    assert llm.generate("Question?", [" \n", "Useful text"]) == "[Mock Answer] Useful text"
+    assert llm.generate("Question?", [" \n"]) == llm.generate("Question?", [])
+
+
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+def test_remote_demo_omits_mock_provider_labels(provider, monkeypatch, capsys) -> None:
+    from ragsql.cli import main
+
+    def fake_post(url, payload, **kwargs):
+        if url.endswith("/embeddings"):
+            return {
+                "data": [
+                    {"index": i, "embedding": [0.5, 0.5]} for i, _ in enumerate(payload["input"])
+                ]
+            }
+        return {"choices": [{"message": {"content": "Remote example answer."}}]}
+
+    monkeypatch.setattr("ragsql.providers.openai_compat._post_json", fake_post)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    assert main(["demo", "--provider", provider]) == 0
+    out = capsys.readouterr().out
+    assert "Remote example answer." in out
+    assert "mock embedder" not in out
+    assert "offline mock LLM" not in out
