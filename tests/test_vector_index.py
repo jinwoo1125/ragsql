@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -225,6 +226,12 @@ FILTERED_ONLY = CostConfig(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_s
 OVERFETCH_ONLY = CostConfig(hnsw_overfetch_min_selectivity=0)
 PATHS = {"hnsw filtered": FILTERED_ONLY, "hnsw over-fetch": OVERFETCH_ONLY}
 
+MULTI_KEY_FILTERS = [
+    "(category = 'hr' OR year > 2023)",
+    "(category = 'hr' OR year > 2023) AND NOT flag = FALSE",
+    "category = 'hr' AND year = 2024 AND flag = FALSE",
+]
+
 FILTERS = [
     "category = 'hr'",
     "year >= 2024",
@@ -237,9 +244,7 @@ FILTERS = [
     "category LIKE 'h%'",
     "category NOT LIKE 'h%'",
     "NOT category = 'hr'",
-    "(category = 'hr' OR year > 2023)",
-    "(category = 'hr' OR year > 2023) AND NOT flag = FALSE",
-    "category = 'hr' AND year = 2024 AND flag = FALSE",
+    *MULTI_KEY_FILTERS,
     "source = 'x.md'",
     "doc_id LIKE 'd01%'",
     "chunk_id IN ('c0001', 'c0002', 'c0300')",
@@ -250,7 +255,11 @@ FILTERS = [
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("where", FILTERS)
 def test_filtered_search_uses_the_index_and_matches_exact_search(where: str, path: str) -> None:
-    backend = DuckDBBackend(cost_config=PATHS[path])
+    config = PATHS[path]
+    if path == "hnsw filtered" and where in MULTI_KEY_FILTERS:
+        # With no typed columns, several metadata keys still read one JSON column.
+        config = replace(config, hnsw_typed_filter_keys=0)
+    backend = DuckDBBackend(cost_config=config)
     backend.upsert_chunks("kb", _rich_chunks())
     exact_backend = DuckDBBackend()
     exact_backend.upsert_chunks("kb", _rich_chunks())
@@ -263,7 +272,8 @@ def test_filtered_search_uses_the_index_and_matches_exact_search(where: str, pat
     # would silently be a full scan under an "hnsw" label.
     q = _queries(1)[0]
     typed = backend._typed("kb")  # the typed filter columns (#70) the backend really uses
-    assert set(typed) >= {"category", "year", "flag"}
+    if config.hnsw_typed_filter_keys:
+        assert set(typed) >= {"category", "year", "flag"}
     if path == "hnsw filtered":
         sql, params = duckdb_backend._ann_sql(plan, DIM, typed=typed)
         params = [*params, q, 10]
@@ -397,6 +407,8 @@ def test_writes_redraw_the_selectivity_sample() -> None:
 
 def _far_filter_case(
     fallback: str = "filtered",
+    *,
+    extra_filter: str = "",
 ) -> tuple[DuckDBBackend, DuckDBBackend, SelectPlan, list[float], set[str]]:
     """Every row passes, but the filter keeps only rows far from the query: an unfiltered
     search over-fetching a few candidates finds none of them."""
@@ -408,7 +420,7 @@ def _far_filter_case(
     q = list(_vectors(600, seed=5)[0])
     near = {h.chunk_id for h in exact_backend.query(_similar(300), q)}
     where = "NOT chunk_id IN (" + ", ".join(f"'{c}'" for c in sorted(near)) + ")"
-    plan = _similar(10, where=where)
+    plan = _similar(10, where=where + extra_filter)
     assert str(backend.explain_path(plan)).startswith("hnsw over-fetch")
     return backend, exact_backend, plan, q, near
 
@@ -459,6 +471,19 @@ def test_the_exact_fallback_setting_keeps_the_v0_9_behaviour(
     hits = backend.query(plan, q)
     assert calls == []
     assert hits == exact_backend.query(plan, q) and len(hits) == 10
+
+
+@needs_vss
+def test_short_multi_column_over_fetch_goes_directly_to_exact_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, exact, plan, q, _ = _far_filter_case(extra_filter=" AND bucket < 100")
+    calls = _count_filtered_searches(monkeypatch)
+
+    hits = backend.query(plan, q)
+
+    assert not calls
+    assert len(hits) == 10 and hits == exact.query(plan, q)
 
 
 @needs_vss
@@ -1039,14 +1064,9 @@ def test_typed_filters_are_used_and_keep_the_index_scan() -> None:
     sql, params = duckdb_backend._ann_sql(one, DIM, typed=typed)
     assert "_m0" in sql and "json_type" not in sql
     assert _uses_hnsw_scan(filtered, sql, [*params, q, 10])
-    # ...but the scan takes a filter on one column only, so two keys keep the JSON predicate
-    # (one `metadata` column).
-    two = _similar(10, where="v > 2 AND w = 'x'")
-    sql, params = duckdb_backend._ann_sql(two, DIM, typed=typed)
-    assert "_m" not in sql and "json_type" in sql
-    assert _uses_hnsw_scan(filtered, sql, [*params, q, 10])
     # Over-fetch filters the index's candidates, so any number of typed columns is fine.
     overfetch = _mixed_backend(hnsw_overfetch_min_selectivity=0)
+    two = _similar(10, where="v > 2 AND w = 'x'")
     sql, params = duckdb_backend._overfetch_sql(two, DIM, typed=overfetch._typed("kb"))
     assert "_m0" in sql and "_m1" in sql and "json_type" not in sql
     assert _uses_hnsw_scan(overfetch, sql, [q, 100, *params, q, 10])
@@ -1054,6 +1074,40 @@ def test_typed_filters_are_used_and_keep_the_index_scan() -> None:
     # A value of another type class than the column, or IS NULL, keeps the JSON predicate.
     assert "json_type" in overfetch.explain_sql(_similar(10, where="v = 'three'"))
     assert "json_type" in overfetch.explain_sql(_similar(10, where="v IS NULL"))
+
+
+@needs_vss
+@pytest.mark.parametrize(
+    "where",
+    [
+        "v > 2 AND w = 'x'",
+        "v > 2 AND w = 'x' AND t = TRUE",
+        "source = 'm.md' AND v > 2",
+        "(doc_id LIKE 'm00%' OR NOT v = 3)",
+    ],
+)
+def test_multi_column_filters_skip_the_filtered_hnsw_path(where: str) -> None:
+    backend = _mixed_backend(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=0)
+    exact = DuckDBBackend()
+    exact.upsert_chunks("kb", _mixed_chunks())
+    plan = _similar(10, where=where)
+
+    assert str(backend.explain_path(plan)).startswith(
+        "exact float32 scan + double rescore (filter reads multiple columns, selectivity~"
+    )
+    assert "array_cosine_similarity" in backend.explain_sql(plan)
+    for q in _queries(3):
+        assert backend.query(plan, q) == exact.query(plan, q)
+
+
+@needs_vss
+def test_constant_builtin_predicate_keeps_a_single_column_filter_on_the_index() -> None:
+    backend = _mixed_backend(hnsw_overfetch_min_selectivity=2, hnsw_filtered_min_selectivity=0)
+    plan = _similar(10, where="source IS NOT NULL AND v > 2")
+    sql, params = duckdb_backend._ann_sql(plan, DIM, typed=backend._typed("kb"))
+
+    assert str(backend.explain_path(plan)).startswith("hnsw filtered ")
+    assert _uses_hnsw_scan(backend, sql, [*params, _queries(1)[0], 10])
 
 
 @needs_vss
