@@ -19,6 +19,7 @@ from ragsql.ast import (
     ExplainStatement,
     IngestStatement,
     InPredicate,
+    JoinClause,
     LikePredicate,
     NotExpr,
     NullPredicate,
@@ -189,7 +190,7 @@ class _AstTransformer(Transformer[Token, Any]):
             )
         return ScoreExpr()
 
-    def col_ref(self, items: list[Token]) -> ColumnExpr:
+    def col_ref(self, items: list[Any]) -> ColumnExpr:
         return ColumnExpr(name=str(items[0]))
 
     def projection(self, items: list[Any]) -> Projection:
@@ -298,14 +299,26 @@ class _AstTransformer(Transformer[Token, Any]):
     def expand_clause(self, items: list[Any]) -> tuple[str, ScalarValue]:
         return ("expand", items[0])
 
+    def collection_list(self, items: list[Token]) -> tuple[str, ...]:
+        return tuple(str(item) for item in items)
+
+    def qualified_column(self, items: list[Token]) -> str:
+        return ".".join(str(item) for item in items)
+
+    def join_clause(self, items: list[Any]) -> tuple[str, JoinClause]:
+        if str(items[2]) != "=":
+            raise ParseError("JOIN ON requires an equality comparison")
+        return ("join", JoinClause(str(items[0]), items[1], items[3]))
+
     def select_stmt(self, items: list[Any]) -> SelectStatement:
         projections: tuple[Projection, ...] = items[0]
-        collection = str(items[1])
+        collection, *other_collections = items[1]
         where: Predicate | None = None
         order_by: OrderBy | None = None
         limit: int | None = None
         rerank: RerankClause | None = None
         expand_window: ScalarValue | None = None
+        join = None
 
         for tag, value in items[2:]:
             if tag == "where":
@@ -318,6 +331,8 @@ class _AstTransformer(Transformer[Token, Any]):
                 rerank = value
             elif tag == "expand":
                 expand_window = value
+            elif tag == "join":
+                join = value
 
         return SelectStatement(
             projections=projections,
@@ -327,6 +342,8 @@ class _AstTransformer(Transformer[Token, Any]):
             limit=limit,
             rerank=rerank,
             expand_window=expand_window,
+            other_collections=tuple(other_collections),
+            join=join,
         )
 
     # --- ASK ---

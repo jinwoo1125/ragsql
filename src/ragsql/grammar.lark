@@ -28,7 +28,10 @@ metadata_clause: "WITH"i "METADATA"i "(" kv_list ")"
 ingest_options: "WITH"i "(" kv_list ")"
 sync_flag: "SYNC"i
 
-select_stmt: "SELECT"i projection_list "FROM"i IDENT where_clause? order_clause? limit_clause? rerank_clause? expand_clause?
+select_stmt: "SELECT"i projection_list "FROM"i collection_list join_clause? where_clause? order_clause? limit_clause? rerank_clause? expand_clause?
+collection_list: IDENT ("," IDENT)*
+join_clause: "JOIN"i IDENT "ON"i qualified_column COMP_OP qualified_column
+qualified_column: IDENT "." IDENT
 
 projection_list: star_proj
                | projection ("," projection)*
@@ -36,6 +39,7 @@ star_proj: "*"
 projection: proj_expr ("AS"i IDENT)?
 proj_expr: IDENT "(" ")" -> score_or_func
          | IDENT -> col_ref
+         | qualified_column -> col_ref
 
 where_clause: "WHERE"i bool_expr
 bool_expr: bool_term ("OR"i bool_term)*
@@ -62,6 +66,7 @@ comparison: column COMP_OP literal -> comp_pred
 // (`not NOT LIKE 'x'`), so LIKE on such a key is a syntax error.
 column: IDENT
       | not_column
+      | qualified_column
 !not_column: "NOT"i  // `!` keeps the token: keys are case-sensitive (not, NOT, Not differ)
 
 COMP_OP: "<=" | ">=" | "!=" | "=" | "<" | ">"

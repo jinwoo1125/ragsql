@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, TypeAlias, cast
 
 from ragsql.ast import (
     AskStatement,
     BoolExpr,
+    ColumnExpr,
+    ComparisonPredicate,
     DeleteStatement,
     DropCollectionStatement,
     ExplainStatement,
@@ -22,6 +24,7 @@ from ragsql.ast import (
     ScalarValue,
     ScoreExpr,
     SelectStatement,
+    SemiJoinPredicate,
     ShowCollectionsStatement,
     Statement,
     VectorIndexStatement,
@@ -79,6 +82,9 @@ class SelectPlan:
     applied_rules: tuple[str, ...] = ()
     # EXPAND WINDOW n: merge each final hit with its n neighbouring chunks in its document.
     expand_window: int | None = None
+    other_collections: tuple[str, ...] = ()
+    join: SemiJoinPredicate | None = None
+    join_columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -207,6 +213,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
 
 
 def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: bool) -> SelectPlan:
+    stmt, join, join_columns = _plan_join(stmt)
     metadata_filter, search = _split_where(stmt.where)
     vector_weight, bm25_weight, hybrid_fusion, rrf_k = _hybrid_options(search)
 
@@ -229,11 +236,22 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
     if expand_window is not None and (type(expand_window) is not int or expand_window < 1):
         raise PlanError(f"EXPAND WINDOW must be a positive integer, got {expand_window!r}")
 
+    other_collections = tuple(c.lower() for c in stmt.other_collections)
+    if other_collections:
+        if search is None or join is not None or expand_window is not None:
+            raise PlanError("Multiple collections require a search without JOIN or EXPAND WINDOW")
+        if len(set(other_collections + (stmt.collection.lower(),))) != len(other_collections) + 1:
+            raise PlanError("A collection may occur only once in FROM")
+    if join is not None and expand_window is not None:
+        raise PlanError("JOIN does not support EXPAND WINDOW")
+
     seen_cols: set[str] = set()
     for proj in stmt.projections:
         if proj.expr == "*":
             continue
-        out_name = proj.alias or ("score" if isinstance(proj.expr, ScoreExpr) else proj.expr.name)
+        out_name = proj.alias or (
+            "score" if isinstance(proj.expr, ScoreExpr) else proj.expr.name.split(".")[-1]
+        )
         if out_name in seen_cols:
             raise PlanError(
                 f"Duplicate output column {out_name!r} in SELECT; use AS <alias> to disambiguate"
@@ -248,7 +266,19 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
         if optimize:
             rules.append("metadata_prefilter_pushdown")
 
-    use_semantic_cache = optimize and search is not None
+    if join is not None:
+        metadata_filter = (
+            join if metadata_filter is None else BoolExpr("AND", (metadata_filter, join))
+        )
+        filter_mode = "prefilter"
+        rules.append("pre_search_semijoin")
+        if join_columns:
+            rules.append("late_join")
+    if other_collections:
+        rules.append("multi_collection_merge")
+
+    # JOIN tables can change outside the engine, and cache entries are owned by one collection.
+    use_semantic_cache = optimize and search is not None and join is None and not other_collections
     if use_semantic_cache:
         rules.append("semantic_cache_lookup")
 
@@ -283,7 +313,75 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
         use_semantic_cache=use_semantic_cache,
         applied_rules=tuple(rules),
         expand_window=expand_window,
+        other_collections=other_collections,
+        join=join,
+        join_columns=join_columns,
     )
+
+
+def _plan_join(
+    stmt: SelectStatement,
+) -> tuple[SelectStatement, SemiJoinPredicate | None, tuple[str, ...]]:
+    clause = stmt.join
+    collection = stmt.collection.lower()
+    table = clause.table.lower() if clause else None
+    join_columns: list[str] = []
+    projections = []
+    for proj in stmt.projections:
+        expr = proj.expr
+        if isinstance(expr, ColumnExpr) and "." in expr.name:
+            prefix, col = expr.name.split(".")
+            if clause and prefix.lower() == table:
+                expr = ColumnExpr(f"{table}.{col.lower()}")
+                join_columns.append(col.lower())
+            elif clause and prefix.lower() == collection:
+                expr = ColumnExpr(col)
+            else:
+                raise PlanError(f"Unknown JOIN qualifier {prefix!r}")
+        projections.append(replace(proj, expr=expr) if expr is not proj.expr else proj)
+
+    conditions = []
+    filters = []
+    for pred in _flatten_and(stmt.where) if stmt.where is not None else []:
+        if isinstance(pred, ComparisonPredicate) and "." in pred.column and clause:
+            prefix, col = pred.column.split(".")
+            if prefix.lower() == table:
+                conditions.append(replace(pred, column=col.lower()))
+                continue
+            if prefix.lower() == collection:
+                pred = replace(pred, column=col)
+        filters.append(pred)
+    where = BoolExpr("AND", tuple(filters)) if filters else None
+    stmt = replace(stmt, projections=tuple(projections), where=where)
+    if clause is None:
+        if stmt.order_by and isinstance(stmt.order_by.expr, ColumnExpr):
+            if "." in stmt.order_by.expr.name:
+                raise PlanError("ORDER BY requires an unqualified column")
+        return stmt, None, ()
+
+    left_table, left_key = clause.left.lower().split(".")
+    right_table, right_key = clause.right.lower().split(".")
+    if left_table == table and right_table == collection:
+        left_table, right_table = right_table, left_table
+        left_key, right_key = right_key, left_key
+    if (
+        table == collection
+        or (left_table, right_table) != (collection, table)
+        or left_key not in {"doc_id", "source", "chunk_id"}
+    ):
+        raise PlanError("JOIN ON requires equality between a collection key and a table column")
+    if stmt.order_by and isinstance(stmt.order_by.expr, ColumnExpr):
+        name = stmt.order_by.expr.name
+        if "." in name or any(
+            isinstance(p.expr, ColumnExpr)
+            and "." in p.expr.name
+            and (p.alias or p.expr.name.split(".")[-1]) == name
+            for p in projections
+        ):
+            raise PlanError("JOIN columns are available only in the projection")
+    assert table is not None
+    join = SemiJoinPredicate(table, left_key, right_key, tuple(conditions))
+    return stmt, join, tuple(dict.fromkeys(join_columns))
 
 
 def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
@@ -300,14 +398,15 @@ def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
 def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskPlan:
     context = _plan_select(stmt.context, optimize, adaptive_rerank)
     rules = context.applied_rules
-    if optimize and "semantic_cache_lookup" not in rules:
+    use_cache = optimize and context.join is None and not context.other_collections
+    if use_cache and "semantic_cache_lookup" not in rules:
         rules += ("semantic_cache_lookup",)
     return AskPlan(
         question=stmt.question,
         context=context,
         model=stmt.model,
         with_citations=stmt.with_citations,
-        use_semantic_cache=optimize,
+        use_semantic_cache=use_cache,
         applied_rules=rules,
     )
 
@@ -374,6 +473,8 @@ def _validate_filter(pred: Predicate) -> None:
             _validate_filter(operand)
     if isinstance(pred, NotExpr):
         _validate_filter(pred.operand)
+    if "." in getattr(pred, "column", ""):
+        raise PlanError("Qualified WHERE columns require a top-level JOIN comparison")
 
 
 def _hybrid_options(

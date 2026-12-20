@@ -84,7 +84,8 @@ EXPLAIN INGEST FROM 'docs/**/*.md' INTO kb SYNC;   -- 지울 문서 미리 보�
 
 ```sql
 SELECT <projection_list>
-FROM <collection>
+FROM <collection> [, <collection> ...]
+[JOIN <table> ON <collection>.<key> = <table>.<key>]
 [WHERE <predicate>]
 [ORDER BY <expr> [ASC | DESC]]
 [LIMIT <int>]
@@ -160,6 +161,31 @@ SELECT chunk_id, content FROM docs
 WHERE content HYBRID MATCH '신규 입사자 온보딩 일정'
 LIMIT 5 RERANK TOP 3 EXPAND WINDOW 1;
 ```
+
+#### 일반 테이블 조인과 권한 필터
+
+```sql
+SELECT kb.doc_id, content, acl.label
+FROM kb JOIN acl ON kb.doc_id = acl.doc_id
+WHERE acl.principal = 'alice' AND content SIMILAR TO '온보딩 일정'
+LIMIT 5;
+```
+
+* 같은 DuckDB 데이터베이스의 `main` 스키마에서 일반 테이블 하나와 조인한다. 컬렉션의 `doc_id`, `source`, `chunk_id`와 테이블의 `VARCHAR` 열을 등호로 비교한다. 테이블 열을 거르는 조건은 `WHERE`의 최상위 `AND` 항에 `테이블.열 비교연산자 리터럴`로 쓴다. 문자열 비교는 이진 비교이며 NULL은 조인 키와 비교 조건에 일치하지 않는다.
+* 권한 세미조인은 점수를 계산하기 전에 실행한다. 일치하는 행이 여럿이어도 후보 청크는 한 번만 들어간다. 벡터 검색은 기존 CBO의 정확 DOUBLE 스캔 경로를 사용한다. `EXPLAIN`에는 `PreSearchSemiJoin`과 물리 경로가 나온다.
+* `테이블.열`을 투영하면 상위 결과에 대해서만, 권한 검사와 같은 DuckDB 읽기 스냅샷에서 값을 조회한다. 같은 키에 대해 투영 값이 서로 다른 행이 여럿이면 `PlanError`가 난다. 이 열을 `ORDER BY`에 넣을 수 없다. `SELECT *`는 컬렉션 열을 반환한다.
+* 조인 시 시맨틱 캐시를 사용하지 않으며 `EXPAND WINDOW`는 지원하지 않는다. 접근 제한은 애플리케이션이 쿼리에 `JOIN`과 권한 조건을 넣어 적용한다.
+
+#### 다중 컬렉션 검색
+
+```sql
+SELECT source, content, SCORE() FROM manuals, tickets
+WHERE content HYBRID MATCH '온보딩 일정' LIMIT 5;
+```
+
+* `SIMILAR TO`와 `HYBRID MATCH`는 모든 컬렉션에 기록된 임베딩 모델과 차원이 같아야 한다. 다르면 임베딩 전에 `PlanError`가 난다. `KEYWORD MATCH`에는 이 제약이 없다.
+* `SIMILAR TO`는 컬렉션별 후보를 원시 코사인 점수로 병합한다. `KEYWORD MATCH`와 `HYBRID MATCH`는 컬렉션별 순위를 `1 / (60 + rank)`로 바꿔 더한다. 컬렉션별 후보 수는 전역 후보 제한 `K`에 대해 `max(4*K, 20)`이며, 제한이 없으면 전체를 사용한다. 동일한 청크 ID와 본문은 하나로 합치고, 동점은 `FROM` 순서와 각 컬렉션의 순위를 따른다.
+* 전역 후보 제한과 `RERANK`는 병합 이후에 적용된다. `EXPLAIN`에는 컬렉션별 검색과 `CollectionMerge`가 나온다. 다중 컬렉션 검색에서는 `JOIN`, `EXPAND WINDOW`, 시맨틱 캐시를 사용할 수 없다.
 
 ### 3.3 `ASK` — 컨텍스트 기반 LLM 답변 생성
 `SELECT` 서브쿼리로 검색된 청크를 컨텍스트로 삼아 LLM 답변을 생성한다.
@@ -341,7 +367,8 @@ metadata_clause: "WITH" "METADATA" "(" kv_list ")"
 ingest_options: "WITH" "(" kv_list ")"
 
 select_stmt: "SELECT" projection_list
-             "FROM" IDENT
+             "FROM" IDENT ("," IDENT)*
+             join_clause?
              where_clause?
              order_clause?
              limit_clause?
@@ -349,7 +376,9 @@ select_stmt: "SELECT" projection_list
              expand_clause?
 
 projection_list: "*" | projection ("," projection)*
-projection: (IDENT | score_func) ("AS" IDENT)?
+join_clause: "JOIN" IDENT "ON" qualified_column "=" qualified_column
+qualified_column: IDENT "." IDENT
+projection: (IDENT | qualified_column | score_func) ("AS" IDENT)?
 score_func: "SCORE" "(" ")"
 
 where_clause: "WHERE" bool_expr
@@ -369,7 +398,7 @@ comparison: column comp_op literal
           | column "IS" "NOT"? "NULL"
           | IDENT "NOT"? "LIKE" literal   -- 문자열 패턴만 플래너가 허용
 
-column: IDENT | "NOT"   -- 비교, IN, IS [NOT] NULL에서 NOT 키의 원래 대소문자를 보존
+column: IDENT | qualified_column | "NOT"  -- 한정 이름은 최상위 JOIN 비교에서만 허용
 
 comp_op: "=" | "!=" | "<" | "<=" | ">" | ">="
 
@@ -390,10 +419,9 @@ literal: STRING | FLOAT | INT | BOOL
 
 ---
 
-## 6. v0.1 범위 외 (Non-Goals)
+## 6. 지원 범위 밖 (Non-Goals)
 
-MVP 단순성을 유지하기 위해 아래 기능은 v0.1에서 제외한다.
-* `JOIN`, `GROUP BY`, `HAVING`, 집계 함수(`COUNT`, `SUM` 등)
+* 여러 일반 테이블의 조인, `GROUP BY`, `HAVING`, 집계 함수(`COUNT`, `SUM` 등)
 * `ASK ... WITH CONTEXT (...)` 외의 일반 중첩 서브쿼리
 * `UPDATE` / 사용자 트랜잭션 (`DELETE FROM`은 3.6에서 지원)
 * 사용자 정의 함수(UDF)

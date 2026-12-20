@@ -31,6 +31,8 @@ class SearchHit:
     content: str
     metadata: dict[str, ScalarValue]
     score: float = 0.0
+    joined: dict[str, Any] = field(default_factory=dict, repr=False)
+    collection: str | None = field(default=None, repr=False)
 
 
 def hit_field(hit: SearchHit, name: str) -> Any:

@@ -19,6 +19,7 @@ from ragsql.chunker import is_in_root_document, load_report, matched_sync_source
 from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
 from ragsql.planner import (
+    DEFAULT_RRF_K,
     AskPlan,
     DeletePlan,
     DropCollectionPlan,
@@ -343,13 +344,15 @@ class Engine:
             expand_window=None,
             order_by=None,
             use_semantic_cache=False,
+            projections=(),
+            join_columns=(),
         )
         _, first_stage, reused_emb = self._execute_select(
             bare, trace=None, query_embedding=query_embedding
         )
-        retrieval = {h.chunk_id: (rank, h.score) for rank, h in enumerate(first_stage, 1)}
+        retrieval = {_hit_identity(h): (rank, h.score) for rank, h in enumerate(first_stage, 1)}
 
-        def component(kind: str) -> dict[str, float]:
+        def component(kind: str) -> dict[tuple[str | None, str], float]:
             assert plan.search is not None
             only = replace(
                 bare,
@@ -360,19 +363,26 @@ class Engine:
                 rrf_k=None,
                 candidate_limit=None,  # every filtered row: BM25 statistics need them all
             )
+            if plan.other_collections:
+                return {
+                    (subplan.collection, hit.chunk_id): hit.score
+                    for subplan in _collection_plans(only)
+                    for hit in self.backend.query(
+                        subplan, query_embedding=reused_emb if kind == "similar" else None
+                    )
+                }
             _, scored, _ = self._execute_select(
-                only,
-                trace=None,
-                query_embedding=reused_emb if kind == "similar" else None,
+                only, trace=None, query_embedding=reused_emb if kind == "similar" else None
             )
-            return {h.chunk_id: h.score for h in scored}
+            return {_hit_identity(h): h.score for h in scored}
 
         kind = plan.search.kind
         vector = component("similar") if kind in ("similar", "hybrid") else {}
         bm25 = component("keyword") if kind in ("keyword", "hybrid") else {}
         details = []
         for rank, hit in enumerate(hits, 1):
-            first = retrieval.get(hit.chunk_id)
+            key = _hit_identity(hit)
+            first = retrieval.get(key)
             details.append(
                 ScoreDetail(
                     chunk_id=hit.chunk_id,
@@ -380,8 +390,8 @@ class Engine:
                     final_score=hit.score,
                     retrieval_rank=first[0] if first else None,
                     retrieval_score=first[1] if first else None,
-                    vector_score=vector.get(hit.chunk_id) if vector else None,
-                    bm25_score=bm25.get(hit.chunk_id) if bm25 else None,
+                    vector_score=vector.get(key),
+                    bm25_score=bm25.get(key),
                 )
             )
         return tuple(details)
@@ -684,10 +694,46 @@ class Engine:
         bypass_cache: bool = False,
         query_embedding: tuple[float, ...] | None = None,
     ) -> tuple[QueryResult, list[SearchHit], tuple[float, ...] | None]:
+        options = dict(trace=trace, bypass_cache=bypass_cache, query_embedding=query_embedding)
+        if plan.join is None:
+            return self._select(plan, **options)
+        snapshot = getattr(self.backend, "join_snapshot", None)
+        if snapshot is None:
+            raise PlanError("JOIN requires a backend that supports relational tables")
+        with snapshot(plan):
+            return self._select(plan, **options)
+
+    def _validate_collections(self, plan: SelectPlan) -> None:
+        if not plan.other_collections:
+            return
+        collections = (plan.collection, *plan.other_collections)
+        for name in collections:
+            self._check_collection_exists(name)
+        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
+            get_dim = getattr(self.backend, "collection_embed_dim", None)
+            if get_dim is None:
+                raise PlanError("Multi-collection vector search requires embedding dimensions")
+            specs = {
+                (self.backend.collection_embed_model(name), get_dim(name)) for name in collections
+            }
+            if len(specs) != 1:
+                raise PlanError(
+                    "Multi-collection vector search requires the same model and dimension"
+                )
+
+    def _select(
+        self,
+        plan: SelectPlan,
+        *,
+        trace: list[ExplainStep] | None,
+        bypass_cache: bool,
+        query_embedding: tuple[float, ...] | None,
+    ) -> tuple[QueryResult, list[SearchHit], tuple[float, ...] | None]:
         needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
         uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
         use_cache = plan.use_semantic_cache and not bypass_cache
 
+        self._validate_collections(plan)
         if needs_embedding:
             self._check_collection_exists(plan.collection)
 
@@ -754,20 +800,7 @@ class Engine:
         if needs_embedding and query_embedding is None:
             query_embedding = _embed_query()
 
-        t_ret = time.perf_counter()
-        hits = self.backend.query(plan, query_embedding=query_embedding)
-        if trace is not None:
-            mode = plan.filter_mode or "none"
-            search_kind = _search_label(plan)
-            trace.append(
-                ExplainStep(
-                    name="BackendRetrieval",
-                    detail=f"collection={plan.collection}, search={search_kind}, "
-                    f"filter_mode={mode}, limit={plan.candidate_limit}",
-                    duration_ms=_elapsed_ms(t_ret),
-                    output_count=len(hits),
-                )
-            )
+        hits = self._retrieve(plan, query_embedding, trace)
 
         rerank_skipped = False
         if plan.rerank is not None and plan.search is not None:
@@ -803,6 +836,19 @@ class Engine:
                     )
                 )
 
+        if plan.join_columns:
+            t_join = time.perf_counter()
+            project_join = self.backend.project_join
+            hits = project_join(plan, hits)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="LateJoin",
+                        detail=", ".join(plan.join_columns),
+                        duration_ms=_elapsed_ms(t_join),
+                        output_count=len(hits),
+                    )
+                )
         t_proj = time.perf_counter()
         columns, rows = _project_hits(plan, hits)
         if trace is not None:
@@ -827,6 +873,61 @@ class Engine:
                 plan.collection, scope_key, cache_embedding, (result, list(hits)), query=cache_query
             )
         return result, hits, query_embedding
+
+    def _retrieve(
+        self,
+        plan: SelectPlan,
+        query_embedding: tuple[float, ...] | None,
+        trace: list[ExplainStep] | None,
+    ) -> list[SearchHit]:
+        groups = []
+        if trace is not None and plan.join is not None:
+            trace.append(_semijoin_step(plan))
+        for subplan in _collection_plans(plan):
+            start = time.perf_counter()
+            group = self.backend.query(subplan, query_embedding=query_embedding)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="BackendRetrieval",
+                        detail=_retrieval_detail(subplan),
+                        duration_ms=_elapsed_ms(start),
+                        output_count=len(group),
+                    )
+                )
+            if not plan.other_collections:
+                return group
+            groups.append([replace(hit, collection=subplan.collection) for hit in group])
+
+        start = time.perf_counter()
+        assert plan.search is not None
+        hits: dict[tuple[str, str], SearchHit] = {}
+        scores: dict[tuple[str, str], float] = {}
+        for group in groups:
+            for rank, hit in enumerate(group, 1):
+                # Chunk IDs encode a source and position, so check text as well when two
+                # collections hold different revisions of a document at the same position.
+                key = (hit.chunk_id, hit.content)
+                if plan.search.kind == "similar":
+                    if key not in hits or hit.score > hits[key].score:
+                        hits[key] = hit
+                        scores[key] = hit.score
+                else:
+                    hits.setdefault(key, hit)
+                    scores[key] = scores.get(key, 0.0) + 1 / (DEFAULT_RRF_K + rank)
+        order = sorted(scores, key=scores.__getitem__, reverse=True)[: plan.candidate_limit]
+        merged = [replace(hits[key], score=scores[key]) for key in order]
+        if trace is not None:
+            trace.append(
+                ExplainStep(
+                    name="CollectionMerge",
+                    detail=_merge_detail(plan),
+                    duration_ms=_elapsed_ms(start),
+                    input_count=sum(map(len, groups)),
+                    output_count=len(merged),
+                )
+            )
+        return merged
 
     def _apply_rerank(
         self,
@@ -882,17 +983,7 @@ class Engine:
             top_k=top_k,
             model=plan.rerank.model,
         )
-        reranked_hits = [
-            SearchHit(
-                chunk_id=hits[idx].chunk_id,
-                doc_id=hits[idx].doc_id,
-                source=hits[idx].source,
-                content=hits[idx].content,
-                metadata=hits[idx].metadata,
-                score=score,
-            )
-            for idx, score in ranked
-        ]
+        reranked_hits = [replace(hits[idx], score=score) for idx, score in ranked]
         if trace is not None:
             model_name = plan.rerank.model or "default"
             trace.append(
@@ -1008,17 +1099,18 @@ class Engine:
         backend_sql: str | None = None
 
         backend_path: str | None = None
-        explain_path = getattr(self.backend, "explain_path", None)  # optional (#59)
-        if isinstance(inner, SelectPlan):
+        if isinstance(inner, (SelectPlan, AskPlan)):
             applied_rules = inner.applied_rules
-            backend_sql = self.backend.explain_sql(inner)
-            if explain_path is not None:
-                backend_path = explain_path(inner)
-        elif isinstance(inner, AskPlan):
-            applied_rules = inner.applied_rules
-            backend_sql = self.backend.explain_sql(inner.context)
-            if explain_path is not None:
-                backend_path = explain_path(inner.context)
+            select = inner.context if isinstance(inner, AskPlan) else inner
+            self._validate_collections(select)
+            if select.join is not None:
+                snapshot = getattr(self.backend, "join_snapshot", None)
+                if snapshot is None:
+                    raise PlanError("JOIN requires a backend that supports relational tables")
+                with snapshot(select):
+                    backend_sql, backend_path = self._explain_select(select)
+            else:
+                backend_sql, backend_path = self._explain_select(select)
         elif isinstance(inner, DeletePlan):
             backend_sql = self.backend.explain_delete_sql(inner)
 
@@ -1077,8 +1169,71 @@ class Engine:
             result=exec_result,
         )
 
+    def _explain_select(self, plan: SelectPlan) -> tuple[str, str | None]:
+        explain_path = getattr(self.backend, "explain_path", None)  # optional (#59)
+        plans = _collection_plans(plan)
+        if not plan.other_collections:
+            return (
+                self.backend.explain_sql(plan),
+                explain_path(plan) if explain_path is not None else None,
+            )
+        sql = "\n".join(
+            f"-- {part.collection}\n{self.backend.explain_sql(part)};" for part in plans
+        )
+        paths = (
+            "; ".join(f"{p.collection}: {explain_path(p) or 'scan'}" for p in plans)
+            if explain_path is not None
+            else None
+        )
+        return sql, paths
+
 
 # --- Helpers ---
+
+
+def _hit_identity(hit: SearchHit) -> tuple[str | None, str]:
+    return hit.collection, hit.chunk_id
+
+
+def _collection_plans(plan: SelectPlan) -> tuple[SelectPlan, ...]:
+    if not plan.other_collections:
+        return (plan,)
+    assert plan.search is not None
+    depth = plan.candidate_limit
+    if depth is not None and plan.search.kind != "similar":
+        depth = max(4 * depth, 20)
+    return tuple(
+        replace(plan, collection=name, other_collections=(), candidate_limit=depth, order_by=None)
+        for name in (plan.collection, *plan.other_collections)
+    )
+
+
+def _merge_detail(plan: SelectPlan) -> str:
+    assert plan.search is not None
+    fusion = "raw cosine" if plan.search.kind == "similar" else f"RRF (k={DEFAULT_RRF_K})"
+    depth = _collection_plans(plan)[0].candidate_limit
+    return (
+        f"{fusion}, collections={1 + len(plan.other_collections)}, "
+        f"per-collection depth={depth}, limit={plan.candidate_limit}"
+    )
+
+
+def _retrieval_detail(plan: SelectPlan) -> str:
+    return (
+        f"collection={plan.collection}, search={_search_label(plan)}, "
+        f"filter_mode={plan.filter_mode or 'none'}, limit={plan.candidate_limit}"
+    )
+
+
+def _semijoin_step(plan: SelectPlan) -> ExplainStep:
+    assert plan.join is not None
+    return ExplainStep(
+        name="PreSearchSemiJoin",
+        detail=(
+            f"{plan.collection}.{plan.join.column} = {plan.join.table}.{plan.join.key} "
+            "(applied inside retrieval before scoring)"
+        ),
+    )
 
 
 def _same_vector(a: Sequence[float], b: Sequence[float], tol: float = 1e-4) -> bool:
@@ -1189,7 +1344,7 @@ def _project_hits(
         if isinstance(proj.expr, ScoreExpr):
             col_names.append(proj.alias or "score")
         elif isinstance(proj.expr, ColumnExpr):
-            col_names.append(proj.alias or proj.expr.name)
+            col_names.append(proj.alias or proj.expr.name.split(".")[-1])
         else:
             col_names.append("*")
 
@@ -1211,6 +1366,8 @@ def _project_hits(
                     row[name] = h.content
                 elif col == "metadata":
                     row[name] = dict(h.metadata)
+                elif "." in col:
+                    row[name] = h.joined[col]
                 else:
                     row[name] = h.metadata.get(col)
         rows_list.append(row)
@@ -1285,15 +1442,17 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         if needs_embedding and not uses_vec_cache:
             assert plan.search is not None
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
-        mode = plan.filter_mode or "none"
-        search_kind = _search_label(plan)
-        steps.append(
+        if plan.join is not None:
+            steps.append(_semijoin_step(plan))
+        steps.extend(
             ExplainStep(
                 name="BackendRetrieval",
-                detail=f"collection={plan.collection}, search={search_kind}, "
-                f"filter_mode={mode}, limit={plan.candidate_limit}",
+                detail=_retrieval_detail(part),
             )
+            for part in _collection_plans(plan)
         )
+        if plan.other_collections:
+            steps.append(ExplainStep(name="CollectionMerge", detail=_merge_detail(plan)))
         if plan.rerank is not None:
             name = "AdaptiveRerank" if plan.adaptive_rerank else "Rerank"
             steps.append(
@@ -1306,6 +1465,8 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
             steps.append(ExplainStep(name="ExpandWindow", detail=f"window={plan.expand_window}"))
         if plan.order_by is not None:
             steps.append(ExplainStep(name="OrderBy", detail=_order_by_detail(plan)))
+        if plan.join_columns:
+            steps.append(ExplainStep(name="LateJoin", detail=", ".join(plan.join_columns)))
         steps.append(ExplainStep(name="Project", detail="Format output columns"))
         return steps
     if isinstance(plan, AskPlan):
