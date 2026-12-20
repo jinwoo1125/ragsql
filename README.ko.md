@@ -286,6 +286,19 @@ engine = Engine(reranker=MyReranker())
 
 DOCX·PPTX·XLSX는 XML을 담은 zip 파일이라 표준 라이브러리만으로 읽으며, extra가 필요 없습니다. 로더 메타데이터도 다른 키처럼 필터에 쓸 수 있고(`WHERE slide = 3`, `WHERE language = 'go'`), 같은 키를 `WITH METADATA`로 주면 그 값이 우선합니다.
 
+**구조 인식 청킹(옵트인).** 기본 청크에는 어디서 왔는지가 남지 않습니다. "연차 규정 › 이월 › 한도" 아래 청크에는 "연차"라는 말이 없을 수 있습니다. `CHUNK BY`의 두 옵션이 그 문맥을 더합니다.
+
+```sql
+INGEST FROM 'docs/**/*.md' INTO kb
+  CHUNK BY (strategy = 'markdown', prefix = 'title');
+```
+
+- `strategy = 'markdown'`은 Markdown 파일을 (코드 블록 밖의) 제목에서 나눕니다. 이웃한 형제 구역은 `size`까지 묶고, 긴 구역은 윈도우로 나누며, 청크마다 `Leave policy > Carryover` 같은 `section` 메타데이터를 붙입니다. 다른 형식은 원래 로더를 씁니다.
+- `prefix = 'title'`은 청크 첫 줄에 `[문서 제목]`(Markdown `#` 제목, 없으면 파일 경로)을 넣습니다. `prefix = 'path'`는 가장 구체적인 위치를 넣습니다. 제목 경로, 코드는 `파일 > 클래스 > 메서드`, Office 파일은 제목·슬라이드·시트입니다.
+- 접두사는 `content`에 저장되므로 임베딩·BM25에 쓰이고 LLM에도 보입니다. 옵션을 바꾸면 그 파일을 다음에 `INGEST`할 때 다시 청킹하며, 그 전까지 기존 컬렉션은 그대로입니다.
+
+이 저장소의 README·명세(질의 31개, `embeddinggemma-300m`, `HYBRID MATCH`)에서 `strategy = 'markdown', prefix = 'title'`은 Recall@1을 0.68에서 0.90으로 올렸고, 돌려준 글자 수는 오히려 줄었습니다. 같은 구역 이름을 쓰는 문서가 많으면 접두사 없는 제목 분할은 문서 문맥을 잃으므로 접두사와 함께 쓰세요(`benchmarks/run_chunking_eval.py`, #80).
+
 **제외 파일.** 와일드카드 패턴은 `git`이 무시할 파일을 건너뜁니다. 작업 디렉터리 아래의 `.gitignore`와 기본 제외 목록(`.git`, `node_modules`, 가상환경, 캐시, `dist`/`build`/`target`, lock 파일, `.duckdb` 파일)을 따릅니다. 와일드카드 없이 이름을 지정한 파일은 항상 읽습니다. `INGEST ... WITH (respect_gitignore = false)`로 끌 수 있습니다. `INGEST ... SYNC`는 디스크에 남아 있지만 이제 제외되는 문서를 지우지 않습니다. 다시 읽지 않을 뿐이며 저장된 청크는 `DELETE`로 지울 때까지 남습니다.
 
 **읽을 수 없는 파일.** UTF-8이 아니거나, 손상된 PDF·Office 파일이거나, extra가 없거나, 크기 제한을 넘는 파일은 이유와 함께 건너뛰었다고 보고하고 나머지 파일은 적재합니다. 맞은 파일이 모두 실패하면 첫 오류로 문장이 실패합니다.

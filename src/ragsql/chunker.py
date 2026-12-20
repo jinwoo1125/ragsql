@@ -282,6 +282,123 @@ def code_symbols(chunks: list[str], language: str | None) -> list[str | None]:
     return out
 
 
+def code_paths(text: str, chunks: list[str], language: str | None) -> list[tuple[str, ...]]:
+    """Per chunk, the enclosing definitions (outermost first) of its first definition line,
+    or of its first line when it has none, found by indentation."""
+    lines = text.split("\n")
+    # The definition stack in effect at each line.
+    stacks: list[tuple[str, ...]] = []
+    stack: list[tuple[int, str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped:
+            indent = len(line) - len(line.lstrip())
+            name = _definition_name(line, language)
+            closes = stripped[0] in "})]" or stripped.startswith("end")
+            while stack and (
+                indent < stack[-1][0] or (indent == stack[-1][0] and (name or not closes))
+            ):
+                stack.pop()
+            if name:
+                stack.append((indent, name))
+        stacks.append(tuple(n for _, n in stack))
+    out: list[tuple[str, ...]] = []
+    pos = 0
+    for chunk in chunks:
+        chunk_lines = chunk.split("\n")
+        first = chunk_lines[0]
+        at = next((i for i in range(pos, len(lines)) if lines[i].strip() == first.strip()), None)
+        if at is None:
+            out.append(())
+            continue
+        pos = at
+        offset = next((i for i, ln in enumerate(chunk_lines) if _definition_name(ln, language)), 0)
+        out.append(stacks[min(at + offset, len(stacks) - 1)])
+    return out
+
+
+# --- Markdown structure (#80) ---
+
+MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_MD_FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def _heading_title(raw: str) -> str:
+    return re.sub(r"[`*_]", "", raw).strip()
+
+
+def markdown_title(text: str) -> str | None:
+    """The first level-1 heading outside fenced code, if any."""
+    in_fence = False
+    for line in text.splitlines():
+        if _MD_FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        match = None if in_fence else _MD_HEADING.match(line)
+        if match and len(match.group(1)) == 1:
+            return _heading_title(match.group(2)) or None
+    return None
+
+
+def markdown_sections(text: str) -> list[tuple[tuple[str, ...], str]]:
+    """(heading path, text) per section, split at headings outside fenced code.
+
+    A section's text starts with its own heading line. A heading with no body of its own
+    only appears in the path of the sections below it.
+    """
+    out: list[tuple[tuple[str, ...], str]] = []
+    path: list[tuple[int, str]] = []
+    buf: list[str] = []
+    in_fence = False
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        heading_only = bool(buf) and _MD_HEADING.match(buf[0]) and not "\n".join(buf[1:]).strip()
+        if body and not heading_only:
+            out.append((tuple(t for _, t in path), body))
+        buf.clear()
+
+    for line in text.splitlines():
+        if _MD_FENCE.match(line):
+            in_fence = not in_fence
+        match = None if in_fence else _MD_HEADING.match(line)
+        if match:
+            flush()
+            level = len(match.group(1))
+            while path and path[-1][0] >= level:
+                path.pop()
+            path.append((level, _heading_title(match.group(2))))
+        buf.append(line)
+    flush()
+    return out
+
+
+def chunk_markdown(
+    text: str, size: int = 500, overlap: int = 50
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Chunk Markdown at headings: (chunk, heading path) pairs.
+
+    Adjacent sections with the same parent are packed together while they fit in `size`
+    (the path is then their parent's); a section longer than `size` is split into
+    sliding windows that all keep its path.
+    """
+    packed: list[tuple[tuple[str, ...], tuple[str, ...], str]] = []  # (parent, path, text)
+    for path, body in markdown_sections(text):
+        if packed:
+            parent, last_path, last_body = packed[-1]
+            if path[:-1] == parent and len(last_body) + 2 + len(body) <= size:
+                common = last_path if last_path == path else parent
+                packed[-1] = (parent, common, f"{last_body}\n\n{body}")
+                continue
+        packed.append((path[:-1], path, body))
+    return [
+        (piece, path)
+        for _, path, body in packed
+        for piece in chunk_text(body, size=size, overlap=overlap)
+    ]
+
+
 class _HTMLText(HTMLParser):
     _SKIP = frozenset({"script", "style", "noscript", "template", "head"})
     _BLOCK = frozenset(
@@ -384,34 +501,84 @@ def _pdf_pieces(path: Path, size: int, overlap: int) -> list[Piece]:
     return out
 
 
-def _load_pieces(path: Path, size: int, overlap: int) -> list[Piece]:
-    """Extract a file's text by its suffix and chunk it; unknown suffixes are read as UTF-8."""
+CHUNK_STRATEGIES = ("size", "markdown")
+CHUNK_PREFIXES = ("none", "title", "path")
+
+
+def _load_pieces(
+    path: Path,
+    size: int,
+    overlap: int,
+    *,
+    strategy: str = "size",
+    prefix: str = "none",
+    source: str | None = None,
+) -> list[Piece]:
+    """Extract a file's text by its suffix and chunk it; unknown suffixes are read as UTF-8.
+
+    `strategy = "markdown"` chunks Markdown files at headings (other formats keep their
+    loader). `prefix` puts a `[label]` line before each chunk (#80): the document title
+    ("title"), or the most specific location the loader knows ("path": heading path for
+    Markdown, enclosing definitions for code, heading / slide / sheet for Office files).
+    """
+    source = source or path.name
     suffix = path.suffix.lower()
+    title = source
+    paths: list[tuple[str, ...]] | None = None
     if suffix == ".pdf":
-        return _pdf_pieces(path, size, overlap)
-    if suffix in OFFICE_SUFFIXES:
-        return _section_pieces(office_sections(path), size, overlap)
-    text = path.read_text(encoding="utf-8")
-    if suffix in (".html", ".htm"):
-        return [(p, {}) for p in chunk_text(html_to_text(text), size=size, overlap=overlap)]
-    if suffix == ".jsonl":
-        # Chunk each record on its own so no chunk mixes two records.
-        return [
-            (piece, {})
-            for record in jsonl_records(text, path.name)
-            for piece in chunk_text(record, size=size, overlap=overlap)
-        ]
-    if suffix in CODE_SUFFIXES:
-        language = LANGUAGES.get(suffix)
-        chunks = chunk_code(text, size=size, overlap=overlap, language=language)
-        out: list[Piece] = []
-        for piece, symbol in zip(chunks, code_symbols(chunks, language), strict=True):
-            meta: dict[str, ScalarValue] = {"language": language} if language else {}
-            if symbol:
-                meta["symbol"] = symbol
-            out.append((piece, meta))
-        return out
-    return [(p, {}) for p in chunk_text(text, size=size, overlap=overlap)]
+        pieces = _pdf_pieces(path, size, overlap)
+    elif suffix in OFFICE_SUFFIXES:
+        pieces = _section_pieces(office_sections(path), size, overlap)
+    else:
+        text = path.read_text(encoding="utf-8")
+        if suffix in (".html", ".htm"):
+            pieces = [(p, {}) for p in chunk_text(html_to_text(text), size=size, overlap=overlap)]
+        elif suffix == ".jsonl":
+            # Chunk each record on its own so no chunk mixes two records.
+            pieces = [
+                (piece, {})
+                for record in jsonl_records(text, path.name)
+                for piece in chunk_text(record, size=size, overlap=overlap)
+            ]
+        elif suffix in CODE_SUFFIXES:
+            language = LANGUAGES.get(suffix)
+            chunks = chunk_code(text, size=size, overlap=overlap, language=language)
+            pieces = []
+            for piece, symbol in zip(chunks, code_symbols(chunks, language), strict=True):
+                meta: dict[str, ScalarValue] = {"language": language} if language else {}
+                if symbol:
+                    meta["symbol"] = symbol
+                pieces.append((piece, meta))
+            if prefix == "path":
+                paths = [(source, *p) for p in code_paths(text, chunks, language)]
+        elif suffix in MARKDOWN_SUFFIXES:
+            title = markdown_title(text) or source
+            if strategy == "markdown":
+                pieces, paths = [], []
+                for piece, heading_path in chunk_markdown(text, size=size, overlap=overlap):
+                    pieces.append(
+                        (piece, {"section": " > ".join(heading_path)} if heading_path else {})
+                    )
+                    paths.append(heading_path)
+            else:
+                pieces = [(p, {}) for p in chunk_text(text, size=size, overlap=overlap)]
+        else:
+            pieces = [(p, {}) for p in chunk_text(text, size=size, overlap=overlap)]
+    if prefix == "none":
+        return pieces
+    out: list[Piece] = []
+    for i, (piece, meta) in enumerate(pieces):
+        label: tuple[str, ...] = (title,)
+        if prefix == "path":
+            if paths is not None and paths[i]:
+                label = paths[i]
+            else:
+                where = next((meta[k] for k in ("heading", "slide", "sheet") if k in meta), None)
+                if where is not None:
+                    name = "slide " if "slide" in meta and "heading" not in meta else ""
+                    label = (title, f"{name}{where}")
+        out.append((f"[{' > '.join(str(x) for x in label)}]\n{piece}", meta))
+    return out
 
 
 def doc_id_for(doc_key: str) -> str:
@@ -579,6 +746,8 @@ def load_report(
     max_file_bytes: int = 10 * 1024 * 1024,
     respect_gitignore: bool = True,
     skip_unreadable: bool = True,
+    strategy: str = "size",
+    prefix: str = "none",
 ) -> LoadReport:
     """Load and chunk every file a pattern matches, as `INGEST` does (#83).
 
@@ -598,7 +767,9 @@ def load_report(
                 raise ValueError(
                     f"File {path.name!r} exceeds the {max_file_bytes}-byte ingest size limit"
                 )
-            pieces = _load_pieces(path, size, overlap)
+            pieces = _load_pieces(
+                path, size, overlap, strategy=strategy, prefix=prefix, source=display_source
+            )
         except UnicodeDecodeError as exc:
             if not skip_unreadable:
                 raise

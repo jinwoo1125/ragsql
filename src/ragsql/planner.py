@@ -25,6 +25,7 @@ from ragsql.ast import (
     Statement,
     VectorIndexStatement,
 )
+from ragsql.chunker import CHUNK_PREFIXES, CHUNK_STRATEGIES
 
 DEFAULT_CHUNK_SIZE = 500
 DEFAULT_CHUNK_OVERLAP = 50
@@ -53,6 +54,8 @@ class IngestPlan:
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
     sync: bool = False
     respect_gitignore: bool = True  # WITH (respect_gitignore = false) reads ignored files (#83)
+    chunk_strategy: str = "size"  # CHUNK BY (strategy = 'markdown') splits at headings (#80)
+    chunk_prefix: str = "none"  # CHUNK BY (prefix = 'title' | 'path') (#80)
 
 
 @dataclass(frozen=True)
@@ -160,7 +163,7 @@ def build_plan(stmt: Statement, *, optimize: bool = True) -> Plan:
 
 def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
     opts = stmt.chunk_options
-    unknown = set(opts) - {"size", "overlap"}
+    unknown = set(opts) - {"size", "overlap", "strategy", "prefix"}
     if unknown:
         raise PlanError(f"Unknown CHUNK BY option(s): {', '.join(sorted(unknown))}")
     size = opts.get("size", DEFAULT_CHUNK_SIZE)
@@ -171,6 +174,17 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         raise PlanError(f"CHUNK BY size must be > 0, got {size}")
     if not 0 <= overlap < size:
         raise PlanError(f"CHUNK BY overlap must satisfy 0 <= overlap < size, got {overlap}")
+    strategy = opts.get("strategy", "size")
+    if strategy not in CHUNK_STRATEGIES:
+        raise PlanError(
+            f"CHUNK BY strategy must be one of {', '.join(map(repr, CHUNK_STRATEGIES))}, "
+            f"got {strategy!r}"
+        )
+    prefix = opts.get("prefix", "none")
+    if prefix not in CHUNK_PREFIXES:
+        raise PlanError(
+            f"CHUNK BY prefix must be one of {', '.join(map(repr, CHUNK_PREFIXES))}, got {prefix!r}"
+        )
     unknown = set(stmt.options) - {"respect_gitignore"}
     if unknown:
         raise PlanError(f"Unknown INGEST WITH option(s): {', '.join(sorted(unknown))}")
@@ -186,6 +200,8 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         metadata=dict(stmt.metadata),
         sync=stmt.sync,
         respect_gitignore=respect_gitignore,
+        chunk_strategy=str(strategy),
+        chunk_prefix=str(prefix),
     )
 
 

@@ -287,6 +287,19 @@ engine = Engine(reranker=MyReranker())
 
 DOCX, PPTX and XLSX are read with the standard library only (they are zip archives of XML), so they need no extra. Loader metadata is filterable like any other key (`WHERE slide = 3`, `WHERE language = 'go'`); `WITH METADATA` wins when it sets the same key.
 
+**Structure-aware chunking (opt-in).** By default a chunk carries no trace of where it came from: a chunk under "Leave policy › Carryover › Limits" may never say "leave". Two `CHUNK BY` options add that context:
+
+```sql
+INGEST FROM 'docs/**/*.md' INTO kb
+  CHUNK BY (strategy = 'markdown', prefix = 'title');
+```
+
+- `strategy = 'markdown'` chunks Markdown files at headings (outside fenced code). Adjacent sibling sections are packed up to `size`, a longer section is split into windows, and each chunk gets a `section` metadata key such as `Leave policy > Carryover`. Other formats keep their loader.
+- `prefix = 'title'` puts `[document title]` on the first line of every chunk: the Markdown `#` title, else the file path. `prefix = 'path'` puts the most specific location instead: the heading path, `file > Class > method` for code, or the heading, slide or sheet for Office files.
+- The prefix is stored in `content`, so it is embedded, matched by BM25 and shown to the LLM. Changing these options re-chunks a file on its next `INGEST`; existing collections are unchanged until then.
+
+On this repository's README/spec (31 queries, `embeddinggemma-300m`, `HYBRID MATCH`), `strategy = 'markdown', prefix = 'title'` raised Recall@1 from 0.68 to 0.90 while returning fewer characters. Heading splits without a prefix lose the document context when many documents share the same section names, so use them with a prefix (`benchmarks/run_chunking_eval.py`, #80).
+
 **Ignored files.** A wildcard pattern skips what `git` would ignore: `.gitignore` files under the working directory, plus a default list (`.git`, `node_modules`, virtualenvs, caches, `dist`/`build`/`target`, lock files, `.duckdb` files). A file named without wildcards is always read, and `INGEST ... WITH (respect_gitignore = false)` turns the rules off. `INGEST ... SYNC` does not remove documents that are now ignored but still on disk: they are no longer re-read, and their stored chunks stay until you `DELETE` them.
 
 **Unreadable files.** A file that cannot be read (not UTF-8, a damaged PDF or Office file, a missing extra, over the size limit) is skipped and reported with its reason; the other files are still ingested. When every matched file fails, the statement fails with the first error.
