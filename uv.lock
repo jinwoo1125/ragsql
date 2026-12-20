@@ -1516,7 +1516,6 @@ wheels = [
 
 [[package]]
 name = "ragsql"
-version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
@@ -1558,7 +1557,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.0" },
 ]
-provides-extras = ["mcp", "dev", "pdf", "docs", "local"]
+provides-extras = ["dev", "docs", "local", "mcp", "pdf"]
 
 [[package]]
 name = "referencing"

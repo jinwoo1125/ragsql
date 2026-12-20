@@ -236,6 +236,11 @@ def test_server_binds_localhost_and_checks_the_host(engine: Engine) -> None:
         )
         with urllib.request.urlopen(req) as resp:
             assert json.loads(resp.read())["type"] == "rows"
+        local = urllib.request.Request(
+            base + "/api/info", headers={API_HEADER: "1", "Host": f"LOCALHOST:{port}"}
+        )
+        with urllib.request.urlopen(local) as resp:
+            assert resp.status == HTTPStatus.OK
         rebound = urllib.request.Request(
             base + "/api/info", headers={API_HEADER: "1", "Host": f"attacker.example:{port}"}
         )
@@ -326,3 +331,29 @@ def test_a_busy_port_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
         assert "cannot listen" in err.getvalue()
     finally:
         blocker.server_close()
+
+
+def test_metadata_is_returned_as_json_object(engine: Engine) -> None:
+    status, body = _call(
+        UIApp(engine),
+        "POST",
+        "/api/run",
+        {"sql": "SELECT metadata FROM h WHERE category = 'hr' LIMIT 1"},
+    )
+    assert status == HTTPStatus.OK
+    assert body["rows"][0]["metadata"]["category"] == "hr"
+
+
+def test_compare_with_no_stable_row_identity_does_not_report_moves(engine: Engine) -> None:
+    app = UIApp(engine)
+    result = app.compare("SELECT source FROM h LIMIT 3", "SELECT chunk_id FROM h LIMIT 3")
+    assert result["ranks"] == {}
+
+
+@pytest.mark.parametrize("port", [80, 443, 8765])
+def test_default_port_host_forms(port: int) -> None:
+    from ragsql.ui import _allowed_hosts
+
+    hosts = _allowed_hosts(port)
+    assert f"localhost:{port}" in hosts
+    assert ("localhost" in hosts) == (port in (80, 443))

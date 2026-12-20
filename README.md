@@ -211,6 +211,8 @@ local_engine = Engine(
 
 `--provider local` embeds in-process with [fastembed](https://github.com/qdrant/fastembed) (ONNX Runtime, no PyTorch): no Ollama server and no API key. The LLM for `ASK` stays the offline mock.
 
+The local extra needs an ONNX Runtime wheel for your Python version and platform. The CI demo uses Python 3.12. On Intel macOS, check the [ONNX Runtime 1.23.2 wheels](https://pypi.org/project/onnxruntime/1.23.2/#files) and the version range required by fastembed.
+
 ```bash
 pip install "ragsql[local]"
 ragsql --provider local -c "INGEST FROM 'docs/*.md' INTO kb; SELECT source FROM kb WHERE content SIMILAR TO 'how many vacation days carry over' LIMIT 3;"
@@ -454,7 +456,8 @@ RERANK TOP 2;
 ```text
 === EXPLAIN ANALYZE (optimizer=ON) ===
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND (json_extract_string(metadata, '$.category') COLLATE "binary") = ?)
+Backend path:  single scan (rows=4 <= 500)
 Steps:
   1. SemanticCacheLookup: MISS [0.001 ms]
   2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.111 ms]
@@ -464,7 +467,7 @@ Steps:
 Total Time: 1.117 ms
 ```
 
-`Backend SQL` shows the first statement only. `KEYWORD MATCH` / `HYBRID MATCH` scan just `chunk_id`, the cosine score and the token count, score in Python, and then fetch the full rows (content, metadata) of the winners alone (late materialization, #44).
+This four-row demo uses a single scan. On larger collections the backend can use late materialization, fetching full rows only for the winning candidates (#44).
 
 Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`:
 
@@ -475,7 +478,8 @@ uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXP
 ```text
 === EXPLAIN (optimizer=ON) ===
 Applied Rules: semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, bm25_len FROM "col_company_docs"
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, bm25_len FROM "col_company_docs"
+Backend path:  single scan (rows=4 <= 500)
 Steps:
   1. SemanticCacheLookup: exact query match
   2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
@@ -726,6 +730,7 @@ Contributions, bug reports, and feature ideas are very welcome!
      uv sync --extra dev
      uv run pytest
      uv run ruff check .
+     uv run ruff format --check .
      ```
    - Never commit API keys, `.env` files, or local database files.
 

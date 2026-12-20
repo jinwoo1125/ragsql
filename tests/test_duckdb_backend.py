@@ -1,3 +1,4 @@
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -381,7 +382,7 @@ def test_hnsw_shadow_rebuilds_when_metadata_appears() -> None:
     try:
         backend.set_vector_index("docs", True)
     except ValueError as exc:
-        if "vss extension" not in str(exc):
+        if os.environ.get("RAGSQL_REQUIRE_VSS") == "1" or "vss extension" not in str(exc):
             raise
         pytest.skip(str(exc))
     assert backend._ensure_shadow("docs")

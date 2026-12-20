@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -96,18 +97,32 @@ def _truncate(text: str, max_len: int = 60) -> str:
     return single if len(single) <= max_len else single[: max_len - 3] + "..."
 
 
+def _display_width(text: str) -> int:
+    return sum(
+        2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+        for char in text
+        if not unicodedata.combining(char)
+    )
+
+
+def _pad_cell(text: str, width: int) -> str:
+    return text + " " * (width - _display_width(text))
+
+
 def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     if not rows:
         return "(0 rows)"
-    widths = [len(h) for h in headers]
+    widths = [_display_width(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
-            widths[i] = max(widths[i], len(cell))
+            widths[i] = max(widths[i], _display_width(cell))
 
     sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
-    header_line = "| " + " | ".join(h.ljust(w) for h, w in zip(headers, widths, strict=True)) + " |"
+    header_line = (
+        "| " + " | ".join(_pad_cell(h, w) for h, w in zip(headers, widths, strict=True)) + " |"
+    )
     body_lines = [
-        "| " + " | ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)) + " |"
+        "| " + " | ".join(_pad_cell(c, w) for c, w in zip(row, widths, strict=True)) + " |"
         for row in rows
     ]
     return "\n".join([sep, header_line, sep, *body_lines, sep])
@@ -152,8 +167,8 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
         if result.create:
             if result.changed:
                 return (
-                    f"Created vector index on '{result.collection}': SIMILAR TO ... LIMIT "
-                    "without filters is now approximate (HNSW)."
+                    f"Created vector index on '{result.collection}': "
+                    "SIMILAR TO with LIMIT or RERANK can use HNSW with metadata filters."
                 )
             return f"Vector index on '{result.collection}' already exists."
         if result.changed:
@@ -320,7 +335,7 @@ def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
             out.flush()
         line = inp.readline()
         if not line:
-            break
+            return run_script(engine, "".join(buffer), out, err)
         stripped = line.strip()
         if not buffer and stripped in (".exit", ".quit", "exit", "quit"):
             break
@@ -557,12 +572,16 @@ def main(
     except RuntimeError as exc:  # e.g. --provider local without the 'local' extra
         err_stream.write(f"Error: {exc}\n")
         return 1
-    engine = Engine(
-        backend=DuckDBBackend(args.db),
-        optimize=not args.no_optimize,
-        allow_outside_root=args.allow_outside_root,
-        **providers,
-    )
+    try:
+        engine = Engine(
+            backend=DuckDBBackend(args.db),
+            optimize=not args.no_optimize,
+            allow_outside_root=args.allow_outside_root,
+            **providers,
+        )
+    except EXPECTED_ERRORS as exc:
+        err_stream.write(f"Error: {exc}\n")
+        return 1
     try:
         if args.mode == "demo":
             from ragsql.demo import DOCS_DIR, run_demo
@@ -574,7 +593,11 @@ def main(
                 err_stream.write(f"Error: {exc}\n")
                 return 1
         if args.mode == "ui":
-            return _serve_ui(engine, args, out_stream, err_stream)
+            try:
+                return _serve_ui(engine, args, out_stream, err_stream)
+            except EXPECTED_ERRORS as exc:
+                err_stream.write(f"Error: {exc}\n")
+                return 1
         if args.mode == "mcp":
             try:
                 from ragsql.mcp_server import build_server
@@ -583,7 +606,7 @@ def main(
                     raise
                 err_stream.write(
                     "MCP support requires the 'mcp' extra: run 'uv sync --extra mcp' "
-                    "in the repository (or 'uv run --extra mcp ragsql mcp').\n"
+                    'in the repository or pip install "ragsql[mcp]" for an installed CLI.\n'
                 )
                 return 1
             if args.watch is None:

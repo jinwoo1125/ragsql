@@ -161,12 +161,13 @@ function el(tag, attrs = {}, ...children) {
 }
 
 function highlight(text, terms) {
+  text = String(text);
   const frag = document.createDocumentFragment();
   if (!terms || !terms.length) { frag.append(text); return frag; }
   const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const re = new RegExp("(" + escaped.join("|") + ")", "gi");
   let last = 0;
-  for (const m of String(text).matchAll(re)) {
+  for (const m of text.matchAll(re)) {
     frag.append(text.slice(last, m.index), el("mark", {}, m[0]));
     last = m.index + m[0].length;
   }
@@ -188,12 +189,14 @@ function rowsTable(data, rankInfo) {
   data.rows.forEach((row, i) => {
     const d = details[i];
     const cells = shown.map((c) => el("td", { class: typeof row[c] === "number" ? "num" : "" },
-                                       typeof row[c] === "number" ? fmt(row[c]) : row[c] ?? ""));
+                                       typeof row[c] === "number" ? fmt(row[c]) :
+                                       row[c] && typeof row[c] === "object" ? JSON.stringify(row[c]) : row[c] ?? ""));
     let delta = null;
     if (rankInfo) {
       const id = d ? d.chunk_id : row.chunk_id;
-      const r = rankInfo[id];
-      if (!r || r.left === null || r.left === undefined) delta = el("span", { class: "new" }, "new");
+      const r = id == null || !Object.hasOwn(rankInfo, id) ? null : rankInfo[id];
+      if (!r) delta = el("span", { class: "muted" }, "–");
+      else if (r.left == null) delta = el("span", { class: "new" }, "new");
       else if (r.left > i + 1) delta = el("span", { class: "up" }, "↑" + (r.left - i - 1));
       else if (r.left < i + 1) delta = el("span", { class: "down" }, "↓" + (i + 1 - r.left));
       else delta = el("span", { class: "muted" }, "=");
@@ -261,15 +264,22 @@ function render(data, rankInfo) {
 function show(target, node) { target.replaceChildren(node); }
 function showError(target, err) { show(target, el("div", { class: "error" }, err.message || String(err))); }
 
-function remember(sql) {
-  const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]").filter((s) => s !== sql);
-  list.unshift(sql);
-  localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 30)));
-  renderHistory();
+function readHistory() {
+  try {
+    const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
-function renderHistory() {
-  const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+function remember(sql) {
+  const list = [sql, ...readHistory().filter((item) => item !== sql)].slice(0, 30);
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch { /* Storage unavailable. */ }
+  renderHistory(list);
+}
+
+function renderHistory(list = readHistory()) {
   $("history").replaceChildren(...(list.length ? list.map((sql) =>
     el("button", { class: "link", title: sql, onclick: () => { $("sql").value = sql; showTab("query"); } },
        sql.length > 60 ? sql.slice(0, 57) + "…" : sql)) : ["No queries yet."]));
@@ -289,7 +299,7 @@ async function runCompare() {
   try {
     const data = await api("/api/compare", { left, right });
     show($("out-left"), render(data.left));
-    show($("out-right"), render(data.right, data.ranks));
+    show($("out-right"), render(data.right, Object.keys(data.ranks).length ? data.ranks : null));
   } catch (err) { showError($("out-left"), err); }
 }
 

@@ -26,6 +26,8 @@ RAGSQL에서 문서 청크가 저장되는 테이블을 **Collection**이라 부
 | `embedding` | `VECTOR` | 임베딩 벡터 |
 | `metadata` | `JSON` | 사용자 정의 메타데이터 |
 
+`SELECT *`는 `chunk_id`, `doc_id`, `source`, `content`, `score`, `metadata`를 반환한다. `embedding`은 내부 검색용이다. 최종 점수는 `SELECT *`의 `score` 또는 명시적 `SCORE()` 프로젝션으로 조회한다. 명시적 `score` 식별자는 동명의 메타데이터 키를 조회한다. 메타데이터는 `metadata` 전체 또는 개별 키로 조회할 수 있다.
+
 * **메타데이터 단축 접근**: `SELECT` / `WHERE`에서 기본 컬럼 외의 식별자(예: `category`, `updated_at`)를 사용하면 자동으로 `metadata` 내부 필드로 해석한다.
 * **특수 함수 `SCORE()`**: 벡터 검색, 하이브리드 검색, 리랭킹의 최종 관련도 점수를 반환한다.
 
@@ -137,7 +139,7 @@ FROM <collection>
 * **v0.1 제약**: 하나의 `SELECT` 문에는 RAG 검색 연산자를 최대 1개까지 사용할 수 있으며, 메타데이터 필터와 `AND`로 결합한다. (`OR` 결합은 플래너 단계에서 명확한 에러 반환)
 
 #### 실행 순서
-`WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(TOP * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
+`WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(top_k * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
 
 * 검색 술어(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`)가 없는 단순 메타데이터/스캔 `SELECT`는 정렬할 점수가 없으므로, 표준 SQL과 동일하게 `ORDER BY`를 적용한 뒤 `LIMIT`을 적용한다.
 
@@ -185,7 +187,7 @@ EXPLAIN ANALYZE <statement>;
   * 넘으면 `SIMILAR TO`는 DuckDB 안에서 정렬·`LIMIT`하고(`top-k pushdown`), `KEYWORD MATCH`/`HYBRID MATCH`는 점수 계산에 필요한 열만 먼저 읽은 뒤 상위 행만 다시 가져온다(`late materialization`).
   * 두 경로의 결과 행·점수·동점 순서는 같다. 행 수는 메타데이터 필터와 무관하게 컬렉션 전체 기준이며, 쓰기(`INGEST`, `DELETE`, `DROP`) 때마다 다시 센다. `DuckDBBackend(cost_config=CostConfig(single_scan_max_rows=0))`은 항상 두 단계 경로를 쓴다.
   * `explain_path`가 없는 커스텀 백엔드는 `backend_path`가 `None`이다.
-  * `CREATE VECTOR INDEX`를 켠 컬렉션에서 후보 수가 있는 `SIMILAR TO`이면 `hnsw (approximate, rows=N)`이고, 백엔드 SQL은 HNSW 후보를 뽑는 1단계 문장이다(3.7). 필터가 있으면 고른 경로와 추정 선택도가 함께 나온다: `hnsw over-fetch (approximate, selectivity~S, candidates=M, rows=N)`, `hnsw filtered (approximate, selectivity~S, rows=N)`, 또는 `exact (selectivity~S < T), <정확 경로>`(#66).
+  * `CREATE VECTOR INDEX`를 켠 컬렉션에서 후보 수가 있는 `SIMILAR TO`이면 `hnsw (approximate, rows=N)`이고, 백엔드 SQL은 HNSW 후보를 뽑는 1단계 문장이다(3.7). 필터가 있으면 고른 경로와 추정 선택도가 함께 나온다: `hnsw over-fetch (approximate, selectivity~S, candidates=M, rows=N)`, `hnsw filtered (approximate, selectivity~S, rows=N)`, 또는 `exact float32 scan + double rescore (selectivity~S < T), rows=N`(#66). 저선택도 경로는 float32로 정확 스캔한 뒤 DOUBLE 정밀도로 후보 점수를 다시 계산한다.
 
 ### 3.5 Collection 관리 (유틸리티)
 ```sql
@@ -215,7 +217,7 @@ CREATE VECTOR INDEX ON <collection>;
 DROP VECTOR INDEX ON <collection>;
 ```
 
-* 명시적으로 켤 때만 쓴다(opt-in). 켜면 그 컬렉션에서 **후보 수 k가 정해진 `SIMILAR TO`**(메타데이터 prefilter가 있어도 된다, #61)가 HNSW 인덱스(DuckDB `vss` 확장)로 후보 k개를 찾는다. k는 `LIMIT`이고, `LIMIT` 없이 `RERANK`만 있으면 옵티마이저가 정한 후보 수(20)다.
+* 명시적으로 켤 때만 쓴다(opt-in). 켜면 그 컬렉션에서 **후보 수 k가 정해진 `SIMILAR TO`**(메타데이터 prefilter가 있어도 된다, #61)가 HNSW 인덱스(DuckDB `vss` 확장)로 후보 k개를 찾는다. k는 `LIMIT`이고, `LIMIT` 없이 `RERANK`만 있으면 `max(top_k * 4, 20)`이다.
 * 근사 검색이다. 돌려주는 행은 정확 검색과 같은 코사인(DOUBLE)으로 다시 점수를 매기고 `(점수 내림차순, rowid 오름차순)`으로 정렬하므로 점수와 동점 순서는 정확 검색과 같다. 다만 어떤 행이 상위 k에 드는지는 다를 수 있다(특히 점수가 같은 행이 많을 때).
 * 필터가 있으면 질의마다 세 경로 중 하나를 고른다(#66). 인덱스용 메모리 테이블이 `doc_id`, `source`, `metadata`를 복사해 두므로 필터의 판정 규칙은 어느 경로든 정확 검색과 같다.
   * **선택도 추정**: 인덱스용 테이블에서 고정 시드로 뽑은 표본 2,000행(그보다 작은 컬렉션은 전체)에 필터를 적용해 남는 비율을 잰다. 표본과 추정값은 `INGEST`/`DELETE` 뒤 처음 쓸 때 다시 만든다.
@@ -360,10 +362,12 @@ rag_predicate: IDENT "SIMILAR" "TO" STRING
              | IDENT "KEYWORD" "MATCH" STRING
              | IDENT "HYBRID" "MATCH" STRING ("(" kv_list ")")?
 
-comparison: IDENT comp_op literal
-          | IDENT "IN" "(" literal ("," literal)* ")"
-          | IDENT "IS" "NOT"? "NULL"
+comparison: column comp_op literal
+          | column "IN" "(" literal ("," literal)* ")"
+          | column "IS" "NOT"? "NULL"
           | IDENT "NOT"? "LIKE" literal   -- 문자열 패턴만 플래너가 허용
+
+column: IDENT | "NOT"   -- 비교, IN, IS [NOT] NULL에서 NOT 키의 원래 대소문자를 보존
 
 comp_op: "=" | "!=" | "<" | "<=" | ">" | ">="
 
