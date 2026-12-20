@@ -233,6 +233,14 @@ class _AstTransformer(Transformer[Token, Any]):
             query=_unquote_sql_string(str(items[1])),
         )
 
+    def exclude_pred(self, items: list[Any]) -> RagPredicate:
+        return RagPredicate(
+            column=str(items[0]),
+            kind="exclude",
+            query=_unquote_sql_string(str(items[1])),
+            options=items[2] if len(items) == 3 else {},
+        )
+
     def keyword_pred(self, items: list[Any]) -> RagPredicate:
         return RagPredicate(
             column=str(items[0]),

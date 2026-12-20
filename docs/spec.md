@@ -153,7 +153,21 @@ FROM <collection> [, <collection> ...]
    * 두 방식 모두 순위·정규화는 메타데이터 필터를 적용한 후보 집합 기준이므로 prefilter와 postfilter는 같은 점수를 낸다. `fusion`과 `rrf_k`는 시맨틱 캐시 키에 포함된다.
    * RRF 점수는 최대 `1 / (rrf_k + 1)`로 압축되어 1·2위의 상대 격차가 작으므로, 적응형 리랭킹(상대 격차 15% 이상이면 생략)이 가중합보다 드물게 리랭크를 생략한다.
 
-* **v0.1 제약**: 하나의 `SELECT` 문에는 RAG 검색 연산자를 최대 1개까지 사용할 수 있으며, 메타데이터 필터와 `AND`로 결합한다. (`OR` 결합은 플래너 단계에서 명확한 에러 반환)
+* 하나의 `SELECT` 문에는 긍정 검색 연산자를 최대 하나 사용하며, 메타데이터 필터와 `AND`로 결합한다. 검색 술어를 `OR`로 결합하면 `PlanError`가 난다.
+
+#### `NOT SIMILAR TO` — 시맨틱 배제
+
+```sql
+SELECT source, SCORE() FROM kb
+WHERE content SIMILAR TO '비동기 Python API'
+  AND content NOT SIMILAR TO '장고 Celery 작업 큐' (delta = 0.05)
+LIMIT 10;
+```
+
+* `content SIMILAR TO`와 최상위 `AND`로 결합하는 단일 배제어다. 단독 사용, 두 번째 배제어 또는 `EXPAND WINDOW`와의 조합은 `PlanError`가 난다.
+* 긍정 질의와 배제어를 컬렉션에 설정된 모델로 한 배치에서 임베딩한다. `cosine(chunk, positive) - cosine(chunk, negative) > delta`인 청크만 통과한다. 유한한 숫자 `delta`의 기본값은 `0.0`이고 점수는 리랭킹 전까지 긍정 코사인이다.
+* 후보 제한과 HNSW 인덱스가 있으면 긍정 유사도 기준으로 과다 추출하고 DOUBLE 점수로 마진을 판정한다. 통과한 후보가 부족하면 FLOAT32 정확 스캔으로 가능한 후보를 유지한 뒤 DOUBLE로 마진과 순위를 다시 계산한다. 인덱스 없는 검색은 DOUBLE 정확 스캔을 사용한다.
+* 배제어를 쓰는 `SELECT`와 이를 컨텍스트로 쓰는 `ASK`는 시맨틱 캐시를 우회한다. `EXPLAIN ANALYZE`는 실제 폴백 경로를 표시하며, `debug=True`는 긍정·배제 점수와 상대 마진을 제공한다.
 
 #### 실행 순서
 `WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(top_k * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
@@ -244,7 +258,7 @@ DROP COLLECTION <collection>;
 DELETE FROM <collection> [WHERE <metadata_filter>];
 ```
 
-* `WHERE`에는 메타데이터 필터(3.2의 비교·`IS NULL`·`LIKE`·`NOT` 등)만 올 수 있다. `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`가 있으면 플래너 에러다.
+* `WHERE`에는 메타데이터 필터(3.2의 비교·`IS NULL`·`LIKE`·`NOT` 등)만 올 수 있다. `SIMILAR TO`, `NOT SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`가 있으면 플래너 에러다.
 * `WHERE`가 없으면 컬렉션의 모든 청크를 지운다. `DROP COLLECTION`과 달리 컬렉션 자체(임베딩 모델 등록 포함)는 남는다.
 * 없는 컬렉션이면 `SELECT`와 같은 "does not exist" 에러를 낸다.
 * 청크와 BM25 포스팅 역색인을 한 트랜잭션에서 함께 지우므로, 이후 `KEYWORD`/`HYBRID` 검색의 BM25 통계는 남은 청크만으로 계산된다.
@@ -406,6 +420,7 @@ bool_factor: "NOT" bool_factor
            | comparison
 
 rag_predicate: IDENT "SIMILAR" "TO" STRING
+             | IDENT "NOT" "SIMILAR" "TO" STRING ("(" kv_list ")")?
              | IDENT "KEYWORD" "MATCH" STRING
              | IDENT "HYBRID" "MATCH" STRING ("(" kv_list ")")?
 

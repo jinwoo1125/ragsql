@@ -33,6 +33,8 @@ class SearchHit:
     score: float = 0.0
     joined: dict[str, Any] = field(default_factory=dict, repr=False)
     collection: str | None = field(default=None, repr=False)
+    exclusion_scores: tuple[float, float] | None = field(default=None, repr=False)
+    retrieval_rank: int | None = field(default=None, repr=False)
 
 
 def hit_field(hit: SearchHit, name: str) -> Any:

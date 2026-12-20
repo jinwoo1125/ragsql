@@ -1168,3 +1168,44 @@ def test_typed_columns_are_rebuilt_for_a_reopened_file(tmp_path: Path) -> None:
 def test_cost_config_rejects_a_bad_typed_key_count(bad: object) -> None:
     with pytest.raises(ValueError, match="hnsw_typed_filter_keys"):
         CostConfig(hnsw_typed_filter_keys=bad)  # type: ignore[arg-type]
+
+
+@needs_vss
+@pytest.mark.parametrize("rejected_count", [4, 180])
+def test_indexed_semantic_exclusion_shortfall_runs_exact_scan(rejected_count):
+    from contextlib import closing
+
+    with closing(Engine()) as engine:
+        # The positive query ranks the excluded vectors ahead of all eligible vectors.
+        # With 180 copies, the first 100 ANN candidates cannot fill the requested three hits.
+        records = [
+            ChunkRecord(f"neg{i}", f"n{i}", "na.md", "negative", (0.995, 0.1))
+            for i in range(rejected_count)
+        ]
+        # The DOUBLE margin is positive by less than one FLOAT32 ulp.
+        boundary_y = 0.99 * ((0.995**2 + 0.1**2) ** 0.5 - 0.995) / 0.1 - 1e-9
+        records += [
+            ChunkRecord("boundary", "b", "b.md", "nearly tied", (0.99, boundary_y)),
+            ChunkRecord("left", "l", "c.md", "allowed", (0.8, -0.6)),
+            ChunkRecord("right", "r", "d.md", "allowed", (0.6, -0.8)),
+        ]
+        engine.backend.upsert_chunks("kb", records)
+        sql = (
+            "SELECT chunk_id, SCORE() FROM kb WHERE content SIMILAR TO 'q' "
+            "AND content NOT SIMILAR TO 'neg' LIMIT 3"
+        )
+        vectors = {"q": (1.0, 0.0), "neg": (0.995, 0.1)}
+
+        class FixedVectors:
+            def embed(self, texts, *, model=None):
+                return [vectors[t] for t in texts]
+
+        engine.embedder = FixedVectors()
+        exact = engine.execute(sql)
+        assert [row["chunk_id"] for row in exact.rows] == ["boundary", "left", "right"]
+        engine.execute("CREATE VECTOR INDEX ON kb")
+        analyzed = engine.execute("EXPLAIN ANALYZE " + sql, debug=True)
+        assert analyzed.result.rows == exact.rows
+        step = next(step for step in analyzed.steps if step.name == "BackendRetrieval")
+        assert ("FLOAT32 exact fallback" in step.detail) == (rejected_count > 100)
+        assert all(d.semantic_margin > 0 for d in analyzed.result.score_details)

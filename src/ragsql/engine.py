@@ -75,6 +75,8 @@ class ScoreDetail:
     retrieval_score: float | None
     vector_score: float | None
     bm25_score: float | None
+    exclusion_score: float | None = None
+    semantic_margin: float | None = None
 
 
 @dataclass(frozen=True)
@@ -340,7 +342,26 @@ class Engine:
         *,
         query_embedding: tuple[float, ...] | None = None,
     ) -> tuple[ScoreDetail, ...]:
-        """Re-run the search's components to explain each returned hit's rank (#84)."""
+        """Explain the scores behind each final rank (#84)."""
+        if plan.exclusion is not None:
+            details = []
+            for rank, hit in enumerate(hits, 1):
+                assert hit.exclusion_scores is not None
+                positive, negative = hit.exclusion_scores
+                details.append(
+                    ScoreDetail(
+                        chunk_id=hit.chunk_id,
+                        final_rank=rank,
+                        final_score=hit.score,
+                        retrieval_rank=hit.retrieval_rank,
+                        retrieval_score=positive,
+                        vector_score=positive,
+                        bm25_score=None,
+                        exclusion_score=negative,
+                        semantic_margin=positive - negative,
+                    )
+                )
+            return tuple(details)
         assert plan.search is not None
         bare = replace(
             plan,
@@ -865,7 +886,25 @@ class Engine:
                 )
             return vec
 
-        if uses_vec_cache and query_embedding is None:
+        negative_embedding = None
+        if plan.exclusion is not None:
+            assert plan.search is not None
+            t0 = time.perf_counter()
+            query_embedding, negative_embedding = self.embedder.embed(
+                [plan.search.query, plan.exclusion.query],
+                model=self.backend.collection_embed_model(plan.collection),
+            )
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="EmbedQuery",
+                        detail="positive and exclusion queries in one batch",
+                        duration_ms=_elapsed_ms(t0),
+                        input_count=2,
+                        output_count=2,
+                    )
+                )
+        elif uses_vec_cache and query_embedding is None:
             query_embedding = _embed_query()
 
         scope_key = _select_cache_scope(plan)
@@ -909,7 +948,9 @@ class Engine:
         if needs_embedding and query_embedding is None:
             query_embedding = _embed_query()
 
-        hits = self._retrieve(plan, query_embedding, trace)
+        hits = self._retrieve(plan, query_embedding, trace, negative_embedding=negative_embedding)
+        if plan.exclusion is not None:
+            hits = [replace(hit, retrieval_rank=rank) for rank, hit in enumerate(hits, 1)]
 
         rerank_skipped = False
         if plan.rerank is not None and plan.search is not None:
@@ -988,18 +1029,31 @@ class Engine:
         plan: SelectPlan,
         query_embedding: tuple[float, ...] | None,
         trace: list[ExplainStep] | None,
+        *,
+        negative_embedding: tuple[float, ...] | None = None,
     ) -> list[SearchHit]:
         groups = []
         if trace is not None and plan.join is not None:
             trace.append(_semijoin_step(plan))
         for subplan in _collection_plans(plan):
             start = time.perf_counter()
-            group = self.backend.query(subplan, query_embedding=query_embedding)
+            actual_path = None
+            if subplan.exclusion is None:
+                group = self.backend.query(subplan, query_embedding=query_embedding)
+            else:
+                assert query_embedding is not None and negative_embedding is not None
+                query_excluding = getattr(self.backend, "query_excluding", None)
+                if query_excluding is None:
+                    raise PlanError("NOT SIMILAR TO requires a backend that supports exclusion")
+                group, actual_path = query_excluding(subplan, query_embedding, negative_embedding)
             if trace is not None:
+                detail = _retrieval_detail(subplan)
+                if actual_path is not None:
+                    detail += f", path={actual_path}"
                 trace.append(
                     ExplainStep(
                         name="BackendRetrieval",
-                        detail=_retrieval_detail(subplan),
+                        detail=detail,
                         duration_ms=_elapsed_ms(start),
                         output_count=len(group),
                     )
@@ -1371,10 +1425,13 @@ def _merge_detail(plan: SelectPlan) -> str:
 
 
 def _retrieval_detail(plan: SelectPlan) -> str:
-    return (
+    detail = (
         f"collection={plan.collection}, search={_search_label(plan)}, "
         f"filter_mode={plan.filter_mode or 'none'}, limit={plan.candidate_limit}"
     )
+    if plan.exclusion is not None:
+        detail += f", semantic exclusion margin > {plan.exclusion.delta}"
+    return detail
 
 
 def _semijoin_step(plan: SelectPlan) -> ExplainStep:
@@ -1591,7 +1648,11 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         steps: list[ExplainStep] = []
         needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
         uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
-        if uses_vec_cache:
+        if plan.exclusion is not None:
+            steps.append(
+                ExplainStep(name="EmbedQuery", detail="positive and exclusion queries in one batch")
+            )
+        elif uses_vec_cache:
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         if plan.use_semantic_cache:
             detail = (

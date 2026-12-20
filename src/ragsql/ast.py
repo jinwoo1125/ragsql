@@ -80,7 +80,7 @@ class SemiJoinPredicate:
 @dataclass(frozen=True)
 class RagPredicate:
     column: str
-    kind: Literal["similar", "keyword", "hybrid"]
+    kind: Literal["similar", "keyword", "hybrid", "exclude"]
     query: str
     options: dict[str, ScalarValue] = field(default_factory=dict)
 
