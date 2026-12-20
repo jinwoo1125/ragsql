@@ -1,5 +1,6 @@
 """RAGSQL: RAG-native SQL query language and optimizer engine."""
 
+from ragsql.async_engine import AsyncEngine
 from ragsql.engine import (
     AskResult,
     Citation,
@@ -21,6 +22,7 @@ __version__ = "0.11.0"
 
 __all__ = [
     "AskResult",
+    "AsyncEngine",
     "Citation",
     "CollectionsResult",
     "DeleteResult",

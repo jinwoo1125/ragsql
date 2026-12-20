@@ -56,6 +56,13 @@ local = [
     "fastembed>=0.10.0",
 ]
 
+langchain = [
+    "langchain-core>=1.2.22,<2",
+]
+llamaindex = [
+    "llama-index-core>=0.14,<0.15",
+]
+
 [tool.hatch.version]
 path = "src/ragsql/__init__.py"
 

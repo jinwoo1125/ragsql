@@ -138,6 +138,121 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
 ```
 
+### Tabular ingestion
+
+With `text_col` set, SQL INGEST reads CSV and Parquet as rows. Other columns become
+metadata unless you set `metadata_cols`.
+
+```sql
+INGEST FROM 'reports/*.parquet' INTO reports
+WITH (text_col = 'body', id_col = 'report_id', metadata_cols = 'team,year')
+SYNC;
+```
+
+Python's `engine.ingest_table("reports.csv", "reports", text_col="body")` also
+accepts Parquet paths and globs. Install `pandas` or `polars pyarrow` for the
+respective DataFrame example.
+
+```python
+import pandas as pd
+
+from ragsql import Engine
+
+engine = Engine()
+rows = pd.DataFrame({"id": ["p1"], "body": ["Travel expense policy"], "team": ["finance"]})
+engine.ingest_dataframe(rows, "reports", source="policies", text_col="body", id_col="id")
+```
+
+```python
+import polars as pl
+
+from ragsql import Engine
+
+engine = Engine()
+rows = pl.DataFrame({"id": ["p1"], "body": ["Travel expense policy"], "team": ["finance"]})
+engine.register_dataframe("policies", rows)
+engine.execute(
+    "INGEST FROM 'policies' INTO reports WITH (format = 'dataframe', text_col = 'body', id_col = 'id')"
+)
+```
+
+Use the same source name and row ID to update a row. Without an explicit ID, row
+numbers start at zero. `SYNC` (or `sync=True` in Python) removes stale rows within
+the selected source. Short cells yield one chunk and long cells use `CHUNK BY`.
+
+### Joining tables and searching collections
+
+Create a regular table in the same DuckDB file before opening RAGSQL. For example,
+create `acl(source VARCHAR, principal VARCHAR, label VARCHAR)` and insert rows
+with the collection's source paths and permitted principals.
+
+```sql
+SELECT kb.source, content, acl.label
+FROM kb JOIN acl ON kb.source = acl.source
+WHERE acl.principal = 'alice' AND content SIMILAR TO 'travel expenses'
+LIMIT 5;
+
+SELECT source, content, SCORE() FROM manuals, tickets
+WHERE content HYBRID MATCH 'travel expenses' LIMIT 5;
+```
+
+The first search filters eligible chunks before scoring and fetches `acl.label`
+after top-k. The second merges per-collection rankings with RRF. Vector and hybrid
+search require matching embedding models and dimensions across collections.
+See the [language specification](docs/spec.md) for the JOIN and fusion rules.
+
+### Async execution
+
+`AsyncEngine` accepts the same constructor options as `Engine`, or an existing engine.
+Use an async context manager to close the DuckDB connection when the block exits.
+
+```python
+import asyncio
+from ragsql import AsyncEngine
+
+
+async def main():
+    async with AsyncEngine() as engine:
+        await engine.execute("INGEST FROM 'examples/sample_docs/*.md' INTO kb")
+        result = await engine.execute(
+            "SELECT source, content FROM kb WHERE content KEYWORD MATCH '연차 이월' LIMIT 3"
+        )
+        print(result.rows)
+
+
+asyncio.run(main())
+```
+
+`AsyncEngine` supports SQL, table and DataFrame ingestion, DataFrame registration and
+cache control. It runs operations in worker threads and serializes them per engine.
+Canceling an await stops the wait. A synchronous operation already running keeps its
+lock until it finishes.
+
+### LangChain and LlamaIndex
+
+Install `ragsql[langchain]` or `ragsql[llamaindex]`. Either adapter accepts an
+`Engine` or `AsyncEngine` with an ingested collection. These examples use
+`engine` and `knowledge_base` from the Python API example.
+
+```python
+from ragsql.adapters.langchain import RAGSQLRetriever
+
+retriever = RAGSQLRetriever(engine, "knowledge_base", mode="hybrid", k=5)
+documents = retriever.invoke("연차 이월")
+```
+
+```python
+from ragsql.adapters.llamaindex import RAGSQLRetriever
+
+retriever = RAGSQLRetriever(engine, "knowledge_base", mode="hybrid", k=5)
+nodes = retriever.retrieve("연차 이월")
+```
+
+Use `ainvoke()` or `aretrieve()` from async code. Both adapters carry chunk IDs,
+sources, metadata and scores, and accept scalar equality filters, reranking and
+window expansion. See the [LangChain retriever interface](https://reference.langchain.com/python/langchain-core/retrievers/BaseRetriever)
+and [LlamaIndex retriever interface](https://developers.llamaindex.ai/python/framework-api-reference/retrievers/).
+
 ### SQL at a Glance
 
 ```sql

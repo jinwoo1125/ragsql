@@ -138,6 +138,119 @@ dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
 8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
 ```
 
+### 표 형식 데이터 적재
+
+SQL `INGEST`에 `text_col`을 지정하면 CSV와 Parquet을 행 단위로 읽습니다.
+`metadata_cols`로 열을 고를 수 있으며, 생략하면 텍스트와 ID를 제외한 열이 메타데이터가 됩니다.
+
+```sql
+INGEST FROM 'reports/*.parquet' INTO reports
+WITH (text_col = 'body', id_col = 'report_id', metadata_cols = 'team,year')
+SYNC;
+```
+
+Python의 `engine.ingest_table("reports.csv", "reports", text_col="body")`도
+Parquet 경로와 glob을 받습니다. DataFrame 예제에는 각각 `pandas` 또는
+`polars pyarrow`를 설치하세요.
+
+```python
+import pandas as pd
+
+from ragsql import Engine
+
+engine = Engine()
+rows = pd.DataFrame({"id": ["p1"], "body": ["출장비 규정"], "team": ["finance"]})
+engine.ingest_dataframe(rows, "reports", source="policies", text_col="body", id_col="id")
+```
+
+```python
+import polars as pl
+
+from ragsql import Engine
+
+engine = Engine()
+rows = pl.DataFrame({"id": ["p1"], "body": ["출장비 규정"], "team": ["finance"]})
+engine.register_dataframe("policies", rows)
+engine.execute(
+    "INGEST FROM 'policies' INTO reports WITH (format = 'dataframe', text_col = 'body', id_col = 'id')"
+)
+```
+
+같은 출처 이름과 행 ID로 다시 적재하면 그 행이 갱신됩니다. ID를 지정하지 않으면
+0부터 행 번호를 씁니다. `SYNC` 또는 Python의 `sync=True`는 지정한 출처에서
+사라진 행을 정리합니다. 짧은 셀은 청크 하나가 되고, 긴 셀은 `CHUNK BY`로 나뉩니다.
+
+### 테이블 조인과 다중 컬렉션 검색
+
+RAGSQL을 열기 전에 같은 DuckDB 파일에 일반 테이블을 만듭니다.
+예를 들어 `acl(source VARCHAR, principal VARCHAR, label VARCHAR)`을 만들고,
+컬렉션의 출처 경로와 접근을 허용할 사용자 이름을 넣습니다.
+
+```sql
+SELECT kb.source, content, acl.label
+FROM kb JOIN acl ON kb.source = acl.source
+WHERE acl.principal = 'alice' AND content SIMILAR TO '출장비'
+LIMIT 5;
+
+SELECT source, content, SCORE() FROM manuals, tickets
+WHERE content HYBRID MATCH '출장비' LIMIT 5;
+```
+
+첫 쿼리는 접근을 허용한 청크만 점수를 계산하고, 상위 결과에 `acl.label`을 붙입니다.
+둘째 쿼리는 컬렉션별 순위를 RRF로 병합합니다. 벡터와 하이브리드 검색은 모든
+컬렉션의 임베딩 모델과 차원이 같아야 합니다. [언어 명세](docs/spec.md)에 조인과 병합 규칙이 있습니다.
+
+### 비동기 실행
+
+`AsyncEngine`에는 `Engine`과 같은 생성 옵션이나 기존 엔진을 넘길 수 있습니다.
+비동기 컨텍스트 매니저가 블록 종료 시 DuckDB 연결을 닫습니다.
+
+```python
+import asyncio
+from ragsql import AsyncEngine
+
+
+async def main():
+    async with AsyncEngine() as engine:
+        await engine.execute("INGEST FROM 'examples/sample_docs/*.md' INTO kb")
+        result = await engine.execute(
+            "SELECT source, content FROM kb WHERE content KEYWORD MATCH '연차 이월' LIMIT 3"
+        )
+        print(result.rows)
+
+
+asyncio.run(main())
+```
+
+SQL 실행, 표 데이터와 DataFrame 적재, DataFrame 등록, 캐시 정리를 지원합니다.
+작업은 스레드에서 실행되며 같은 엔진의 작업은 순서대로 처리됩니다. 대기를
+취소해도 이미 시작된 동기 작업은 완료될 때까지 잠금을 유지합니다.
+
+### LangChain과 LlamaIndex
+
+`ragsql[langchain]` 또는 `ragsql[llamaindex]`를 설치하고 컬렉션을 적재한
+`Engine` 또는 `AsyncEngine`을 넘깁니다. 아래 코드는 Python API 예제의
+`engine`과 `knowledge_base`를 사용합니다.
+
+```python
+from ragsql.adapters.langchain import RAGSQLRetriever
+
+retriever = RAGSQLRetriever(engine, "knowledge_base", mode="hybrid", k=5)
+documents = retriever.invoke("연차 이월")
+```
+
+```python
+from ragsql.adapters.llamaindex import RAGSQLRetriever
+
+retriever = RAGSQLRetriever(engine, "knowledge_base", mode="hybrid", k=5)
+nodes = retriever.retrieve("연차 이월")
+```
+
+비동기 코드에서는 `ainvoke()` 또는 `aretrieve()`를 씁니다. 두 어댑터는 청크 ID,
+출처, 메타데이터와 점수를 반환하며 스칼라 동등 비교, 리랭킹, 이웃 청크 확장을
+지원합니다. [LangChain 리트리버 인터페이스](https://reference.langchain.com/python/langchain-core/retrievers/BaseRetriever),
+[LlamaIndex 리트리버 인터페이스](https://developers.llamaindex.ai/python/framework-api-reference/retrievers/).
+
 ### SQL 한눈에 보기
 
 ```sql
