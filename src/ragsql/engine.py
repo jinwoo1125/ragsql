@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import RLock
 from typing import Any, TypeAlias
 
 from ragsql.ast import ColumnExpr, IngestStatement, ScalarValue, ScoreExpr
@@ -300,6 +301,8 @@ class Engine:
         self._probed: set[tuple[str, str | None]] = set()
         self._last_debug_ms: float = 0.0
         self._dataframes: dict[str, Any] = {}
+        self._async_lock = RLock()
+        self._async_closed = False
 
     def execute(
         self, sql: str, *, optimize: bool | None = None, debug: bool = False
@@ -403,8 +406,11 @@ class Engine:
         self._cache.clear()
 
     def close(self) -> None:
-        self.backend.close()
-        self._dataframes.clear()
+        with self._async_lock:
+            if not self._async_closed:
+                self.backend.close()
+                self._dataframes.clear()
+                self._async_closed = True
 
     def register_dataframe(self, name: str, frame: Any) -> None:
         """Bind a DataFrame to a name for SQL INGEST with format='dataframe'."""

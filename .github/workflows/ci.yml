@@ -45,6 +45,15 @@ jobs:
           RAGSQL_REQUIRE_VSS: "1"
         run: uv run --python ${{ matrix.python-version }} pytest
 
+      - name: Run optional ecosystem contracts
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          RAGSQL_REQUIRE_VSS: "1"
+        run: >-
+          uv run --python 3.12 --extra dev --extra langchain --extra llamaindex
+          --with pandas --with polars --with pyarrow
+          pytest tests/test_adapters.py tests/test_async_engine.py tests/test_tabular.py
+
   offline-package:
     name: offline package smoke test
     runs-on: ubuntu-latest
