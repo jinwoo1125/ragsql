@@ -137,17 +137,23 @@ class UIApp:
                     HTTPStatus.FORBIDDEN,
                     "this statement changes data; start the UI with --allow-writes to run it",
                 )
-            t0 = time.perf_counter()
             with self.lock:
                 # A debugger should show the whole pipeline, not a semantic cache hit.
                 self.engine.clear_semantic_cache()
+                t0 = time.perf_counter()
                 result = self.engine.execute(sql, debug=True)
-            elapsed = (time.perf_counter() - t0) * 1000.0
+                debug_ms = float(getattr(self.engine, "_last_debug_ms", 0.0))
+                elapsed = max(0.0, (time.perf_counter() - t0) * 1000.0 - debug_ms)
         except ApiError:
             raise
         except EXPECTED_ERRORS as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(exc).__name__}: {exc}") from exc
-        return {**result_json(result), "elapsed_ms": elapsed, "terms": _search_terms(plan)}
+        return {
+            **result_json(result),
+            "elapsed_ms": elapsed,
+            "debug_ms": debug_ms,
+            "terms": _search_terms(plan),
+        }
 
     def compare(self, left: str, right: str) -> dict[str, Any]:
         a, b = self.run(left), self.run(right)

@@ -20,6 +20,7 @@ from ragsql.ast import (
     RagPredicate,
     RerankClause,
     ScalarValue,
+    ScoreExpr,
     SelectStatement,
     ShowCollectionsStatement,
     Statement,
@@ -227,6 +228,17 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
     expand_window = stmt.expand_window
     if expand_window is not None and (type(expand_window) is not int or expand_window < 1):
         raise PlanError(f"EXPAND WINDOW must be a positive integer, got {expand_window!r}")
+
+    seen_cols: set[str] = set()
+    for proj in stmt.projections:
+        if proj.expr == "*":
+            continue
+        out_name = proj.alias or ("score" if isinstance(proj.expr, ScoreExpr) else proj.expr.name)
+        if out_name in seen_cols:
+            raise PlanError(
+                f"Duplicate output column {out_name!r} in SELECT; use AS <alias> to disambiguate"
+            )
+        seen_cols.add(out_name)
 
     rules: list[str] = []
 

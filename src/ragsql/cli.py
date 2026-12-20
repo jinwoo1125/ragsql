@@ -367,6 +367,8 @@ def _serve_watched(engine: Engine, args: argparse.Namespace, build_server: Any, 
         ).run("stdio")
     finally:
         watcher.stop()
+        with lock:
+            engine.close()
     return 0
 
 

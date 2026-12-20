@@ -156,3 +156,66 @@ def test_the_background_thread_picks_up_a_change(tmp_path: Path) -> None:
 def test_interval_is_validated(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="interval"):
         FolderWatcher(Engine(), tmp_path, "files", interval=0)
+
+
+@pytest.mark.parametrize("name", ["bad-name", "files\n"])
+def test_collection_name_is_validated(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="Invalid collection name"):
+        FolderWatcher(Engine(), tmp_path, name)
+
+
+def test_stop_during_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    watcher, engine, _ = _watcher(tmp_path)
+    for name in ("a.md", "b.md"):
+        _touch(tmp_path / name, "watched")
+    execute = watcher._execute
+
+    def stop_after_first(sql: str) -> None:
+        execute(sql)
+        watcher.stop()
+
+    monkeypatch.setattr(watcher, "_execute", stop_after_first)
+    watcher.tick()
+    assert _sources(engine) == ["a.md"]
+    assert watcher._applied is None
+
+
+def test_initial_sync_keeps_manually_ingested_yaml(tmp_path: Path) -> None:
+    watcher, engine, _ = _watcher(tmp_path)
+    _touch(tmp_path / "manual.yaml", "key: value")
+    engine.execute("INGEST FROM 'manual.yaml' INTO files")
+    watcher.tick()
+    assert _sources(engine) == ["manual.yaml"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError, ValueError])
+def test_retry_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type) -> None:
+    watcher, engine, _ = _watcher(tmp_path)
+    _touch(tmp_path / "a.md", "watched")
+    execute = watcher._execute
+    attempts = 0
+
+    def fail_once(sql: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error("ingest failed")
+        execute(sql)
+
+    monkeypatch.setattr(watcher, "_execute", fail_once)
+    watcher.tick()
+    watcher.tick()
+    assert attempts == (1 if error is ValueError else 2)
+    assert _sources(engine) == ([] if error is ValueError else ["a.md"])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX filename")
+@pytest.mark.parametrize("name", [r"a\'b.md", r"a\\b.md"])
+def test_backslash_in_filename(tmp_path: Path, name: str) -> None:
+    watcher, engine, _ = _watcher(tmp_path)
+    _touch(tmp_path / name, "watched")
+    watcher.tick()
+    assert _sources(engine) == [name]
+    (tmp_path / name).unlink()
+    _settle(watcher)
+    assert _sources(engine) == []

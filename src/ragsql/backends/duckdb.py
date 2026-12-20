@@ -945,6 +945,7 @@ class DuckDBBackend:
 
     def __init__(self, db_path: str = ":memory:", *, cost_config: CostConfig | None = None) -> None:
         self._conn = duckdb.connect(db_path)
+        self._closed = False
         self.cost_config = cost_config or CostConfig()
         # Row count per collection for the size-aware path choice; dropped on every write.
         self._row_counts: dict[str, int] = {}
@@ -1130,6 +1131,10 @@ class DuckDBBackend:
         ).fetchall()
         return {str(content): tuple(float(x) for x in emb) for content, emb in rows}
 
+    def has_collection(self, collection: str) -> bool:
+        """True if the collection is registered in this database."""
+        return self._collection_exists(collection)
+
     def _collection_exists(self, collection: str) -> bool:
         _validate_ident(collection)
         row = self._conn.execute(
@@ -1237,18 +1242,27 @@ class DuckDBBackend:
             raise
         dim = self.collection_embed_dim(collection)  # embed_dim is None without new chunks
         if collection in self._vec_built and dim is not None:
-            # After the commit: one transaction cannot write to two databases.
-            self._sync_shadow(
-                collection,
-                [
-                    f"DELETE FROM {_vec_table(collection)} "
-                    "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
-                    f"INSERT INTO {_vec_table(collection)} "
-                    f"{self._shadow_select(collection, dim)} "
-                    "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
-                ],
-                [doc_ids],
-            )
+            # If the index was built before metadata keys existed, drop it so the next HNSW
+            # query rebuilds the shadow with typed filter columns (#70).
+            if (
+                not self._typed_keys.get(collection)
+                and self.cost_config.hnsw_typed_filter_keys > 0
+                and any(c.metadata for c in chunks)
+            ):
+                self._drop_shadow(collection)
+            else:
+                # After the commit: one transaction cannot write to two databases.
+                self._sync_shadow(
+                    collection,
+                    [
+                        f"DELETE FROM {_vec_table(collection)} "
+                        "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
+                        f"INSERT INTO {_vec_table(collection)} "
+                        f"{self._shadow_select(collection, dim)} "
+                        "WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))",
+                    ],
+                    [doc_ids],
+                )
         return len(rows)
 
     def show_collections(self) -> list[CollectionInfo]:
@@ -1272,12 +1286,18 @@ class DuckDBBackend:
             return False
         self._drop_shadow(collection)
         tbl = _table_name(collection)
-        self._conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-        self._conn.execute(f'DROP TABLE IF EXISTS "{_postings_table(collection)}"')
-        self._conn.execute(
-            f'DELETE FROM "{_REGISTRY_TABLE}" WHERE name = ?',
-            [collection],
-        )
+        self._conn.begin()
+        try:
+            self._conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+            self._conn.execute(f'DROP TABLE IF EXISTS "{_postings_table(collection)}"')
+            self._conn.execute(
+                f'DELETE FROM "{_REGISTRY_TABLE}" WHERE name = ?',
+                [collection],
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         return True
 
     def delete_chunks(self, plan: DeletePlan) -> int:
@@ -1931,4 +1951,6 @@ class DuckDBBackend:
         )
 
     def close(self) -> None:
-        self._conn.close()
+        if not self._closed:
+            self._closed = True
+            self._conn.close()
