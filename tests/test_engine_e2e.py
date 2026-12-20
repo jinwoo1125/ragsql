@@ -178,6 +178,7 @@ def test_semantic_cache_hit_and_invalidation(tmp_path: Path) -> None:
     ("first", "second"),
     [
         ("2025년 규정", "2026년 규정"),
+        ("50만원 한도", "50억원 한도"),
         ("ERR-4092 fix", "SEC-4092 fix"),
         ("E1023 fix", "E1032 fix"),
         ("set limit to -5", "set limit to +5"),

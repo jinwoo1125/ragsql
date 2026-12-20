@@ -169,7 +169,7 @@ _DEFAULT_SEMANTIC_CACHE_THRESHOLD = 0.99
 _PROTECTED_QUERY_TOKENS = re.compile(
     r"`[^`\n]+`|\b[A-Za-z_]+(?:[-.#][A-Za-z_]+)*[-.#]?\d[\w.-]*"
     r"|\b[A-Za-z][A-Za-z0-9]*_[A-Za-z_0-9]+"
-    r"|[-+#]?\d+(?:[.,:/-]\d+)*(?:%|[A-Za-z_][A-Za-z_\d]*)?"
+    r"|[-+#]?\d+(?:[.,:/-]\d+)*(?:%|[^\W\d]\w*)?"
 )
 
 
