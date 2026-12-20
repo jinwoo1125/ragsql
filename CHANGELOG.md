@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+
+- Print the installed package version with `ragsql --version` or `ragsql -V`. ([#128](https://github.com/jinwoo1125/ragsql/pull/128))
+- Add opt-in semantic exclusion to `SIMILAR TO` with one `content NOT SIMILAR TO` condition. The relative cosine margin defaults to zero. The engine embeds both texts in one batch and verifies the margin in DOUBLE. An undersized indexed shortlist triggers exact search. ([#129](https://github.com/jinwoo1125/ragsql/pull/129))
+- Let `ASK` abstain below a caller-specified raw cosine threshold. The decision precedes reranking and generation and appears in `EXPLAIN ANALYZE`. Use `ABSTAIN BELOW` in SQL or `abstain_below=` in Python. ([#130](https://github.com/jinwoo1125/ragsql/pull/130))
+
+### Benchmarks
+
+- On 50,000 real embeddinggemma vectors, one exclusion raised embedding-inclusive P95 from 12.82 ms to 22.86 ms over 150 paired trials. Recall@10 against exact exclusion was 0.996. ([#112](https://github.com/jinwoo1125/ragsql/issues/112#issuecomment-7891970220))
+- The filtered HNSW planner retains the 7.5% selectivity threshold and 2,000-candidate cap. The grouped HNSW experiments and context-policy benchmark are recorded in their issues. ([#123](https://github.com/jinwoo1125/ragsql/issues/123#issuecomment-7891429273), [#109](https://github.com/jinwoo1125/ragsql/issues/109#issuecomment-7891562453), [#113](https://github.com/jinwoo1125/ragsql/issues/113#issuecomment-7892163089))
+
 ## 1.0.0
 
 ### Added

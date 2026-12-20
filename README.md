@@ -66,6 +66,8 @@ pip install "ragsql[pdf]"
 pip install "ragsql[local]"
 ```
 
+Run `ragsql --version` or `ragsql -V` to print the installed version.
+
 To run the examples and benchmarks, or to contribute, install from source:
 
 ```bash
@@ -796,6 +798,10 @@ On 103 Korean queries over 445 chunks, the Hangul-bigram tokenizer (T0) remains 
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | T0 (default) | 0.97 | 0.88 | 0.95 | 0.87 | 23,819 |
 | T2 (Hangul bigrams only) | 0.98 | 0.90 | 0.95 | 0.87 | 19,754 |
+
+### 2h. Semantic exclusion
+
+On 50,000 embeddinggemma vectors, one exclusion increased embedding-inclusive P95 from 12.82 ms to 22.86 ms (1.78×). Recall@10 against exact exclusion was 0.996. [Benchmark details](https://github.com/jinwoo1125/ragsql/issues/112#issuecomment-7891970220).
 
 ### 3. Scale Benchmark
 
