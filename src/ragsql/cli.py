@@ -435,6 +435,7 @@ def main(
         prog="ragsql",
         description="RAGSQL: RAG-native SQL query language and optimizer CLI.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "mode",
         nargs="?",
