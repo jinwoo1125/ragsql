@@ -105,19 +105,17 @@ class CostConfig:
       most one shadow column. The filter is evaluated inside the index search (#61, #104).
     - Otherwise, exact search.
 
-    On 50k real embeddings, over-fetch was about 2x (1.9-2.6x) faster than filtered HNSW
-    from 50% down to 5% selectivity. Its recall@10 was 0.990-0.996, against 0.992-1.000 for
-    filtered HNSW. At 1% selectivity, exact search beat filtered HNSW. A threshold above 1
-    turns that path off.
+    Both thresholds default to 7.5% (#69). On 50k real embeddings, the exact scan won
+    across random, near and far filters through 5%. Over-fetch was faster at 10% and 20%
+    for random and near filters. Set the filtered threshold below the over-fetch threshold
+    to give filtered HNSW an initial range. A threshold above 1 disables initial routing to
+    that path.
 
     `hnsw_overfetch_fallback`: what an over-fetch that comes up short (fewer than k
-    candidates pass the filter) reruns. "filtered" (the default since #68) reruns it with
-    filtered HNSW if the filter can use the index. This path does not depend on where the
-    filter's rows lie: on 50k real
-    embeddings, a filter whose rows were all far from the query went from 20.3 to 15.7 ms,
-    and random filters, which come up short in 2-6% of searches, got no slower. "exact"
-    reruns exact search, as does a short over-fetch on a multi-column filter. Whatever the
-    path, a search that is still short is rerun exactly, so results are never short.
+    candidates pass the filter) reruns. "exact" (the default) runs the exact scan. On
+    50k real embeddings with a 10% far filter, this lowered P95 from 18.5 to 7.1 ms
+    (#69). "filtered" tries filtered HNSW (#68) when the filter can use the index, then
+    runs the exact scan if the result is still short. Multi-column filters rerun exactly.
 
     `hnsw_float_exact_scan`: on an indexed collection, a filtered search that runs exactly
     (below `hnsw_filtered_min_selectivity`, or the rerun of a short index search) finds its
@@ -137,10 +135,10 @@ class CostConfig:
 
     single_scan_max_rows: int = 500
     hnsw_ef_search: int = 256
-    hnsw_overfetch_min_selectivity: float = 0.05
-    hnsw_filtered_min_selectivity: float = 0.02
+    hnsw_overfetch_min_selectivity: float = 0.075
+    hnsw_filtered_min_selectivity: float = 0.075
     hnsw_overfetch_max_candidates: int = 2000
-    hnsw_overfetch_fallback: str = "filtered"
+    hnsw_overfetch_fallback: str = "exact"
     hnsw_float_exact_scan: bool = True
     hnsw_typed_filter_keys: int = 16
 
@@ -1564,9 +1562,9 @@ class DuckDBBackend:
         ordered by (score desc, rowid asc), so scores and tie order match exact search: only
         which rows make the top k is approximate. Over-fetch (#66) applies the filter to the
         unfiltered candidates in the shadow table, with the same compiled predicate as exact
-        search; fewer than k survivors rerun with filtered HNSW (`hnsw_overfetch_fallback`,
-        #68), and a filtered search that is short too reruns exactly: with the FLOAT scan of
-        the shadow (#72) unless `hnsw_float_exact_scan` is off, else on the DOUBLE path.
+        search. A short index search reruns exactly, using the FLOAT scan of the shadow
+        (#72) unless `hnsw_float_exact_scan` is off. Short over-fetches can try filtered
+        HNSW first with `hnsw_overfetch_fallback="filtered"` (#68).
         """
         dim, path, _, overfetch = route
         k = plan.candidate_limit

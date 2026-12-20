@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed defaults
+
+- Indexed `SIMILAR TO` uses exact search below 7.5% estimated filter selectivity and HNSW over-fetch at or above 7.5%. A short over-fetch reruns exactly. `CostConfig` still allows filtered HNSW as an initial path or fallback. ([#69](https://github.com/jinwoo1125/ragsql/issues/69))
+
+### Fixes
+
+- Filters that read several shadow-table columns use over-fetch or exact search. `EXPLAIN` reports when the multi-column filter leads to an exact scan. ([#104](https://github.com/jinwoo1125/ragsql/issues/104))
+
 ## 0.11.0
 
 ### Changed defaults

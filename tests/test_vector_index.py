@@ -354,10 +354,11 @@ def test_the_filter_selectivity_picks_the_path() -> None:
     backend.set_vector_index("kb", True)
     cases = {
         "bucket < 50": "hnsw over-fetch (approximate, selectivity~0.500, candidates=40, rows=600)",
-        "bucket < 5": "hnsw over-fetch (approximate, selectivity~0.050, candidates=400, rows=600)",
-        "bucket < 3": "hnsw filtered (approximate, selectivity~0.030, rows=600)",
-        "bucket < 1": "exact float32 scan + double rescore (selectivity~0.010 < 0.02, rows=600)",
-        "bucket < 0": "exact float32 scan + double rescore (selectivity~0.000 < 0.02, rows=600)",
+        "bucket < 8": "hnsw over-fetch (approximate, selectivity~0.080, candidates=250, rows=600)",
+        "bucket < 7": "exact float32 scan + double rescore (selectivity~0.070 < 0.075, rows=600)",
+        "bucket < 3": "exact float32 scan + double rescore (selectivity~0.030 < 0.075, rows=600)",
+        "bucket < 1": "exact float32 scan + double rescore (selectivity~0.010 < 0.075, rows=600)",
+        "bucket < 0": "exact float32 scan + double rescore (selectivity~0.000 < 0.075, rows=600)",
     }
     for where, expected in cases.items():
         plan = _similar(10, where=where)
@@ -373,7 +374,7 @@ def test_the_filter_selectivity_picks_the_path() -> None:
     # The candidate count is capped, and a threshold above 1 turns over-fetch off.
     capped = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_max_candidates=100))
     capped.set_vector_index("kb", True)
-    assert "candidates=100," in str(capped.explain_path(_similar(10, where="bucket < 5")))
+    assert "candidates=100," in str(capped.explain_path(_similar(10, where="bucket < 8")))
     off = _bucket_backend(cost_config=CostConfig(hnsw_overfetch_min_selectivity=1.5))
     off.set_vector_index("kb", True)
     assert str(off.explain_path(_similar(10, where="bucket < 50"))).startswith("hnsw filtered")
@@ -406,15 +407,16 @@ def test_writes_redraw_the_selectivity_sample() -> None:
 
 
 def _far_filter_case(
-    fallback: str = "filtered",
+    fallback: str | None = None,
     *,
     extra_filter: str = "",
 ) -> tuple[DuckDBBackend, DuckDBBackend, SelectPlan, list[float], set[str]]:
     """Every row passes, but the filter keeps only rows far from the query: an unfiltered
     search over-fetching a few candidates finds none of them."""
-    backend = _bucket_backend(
-        cost_config=CostConfig(hnsw_overfetch_max_candidates=10, hnsw_overfetch_fallback=fallback)
-    )
+    config = CostConfig(hnsw_overfetch_max_candidates=10)
+    if fallback is not None:
+        config = replace(config, hnsw_overfetch_fallback=fallback)
+    backend = _bucket_backend(cost_config=config)
     exact_backend = _bucket_backend()
     backend.set_vector_index("kb", True)
     q = list(_vectors(600, seed=5)[0])
@@ -450,7 +452,7 @@ def _count_filtered_searches(
 def test_over_fetch_that_comes_up_short_reruns_with_filtered_hnsw(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend, exact_backend, plan, q, near = _far_filter_case()
+    backend, exact_backend, plan, q, near = _far_filter_case("filtered")
     calls = _count_filtered_searches(monkeypatch)
     hits = backend.query(plan, q)
     assert len(calls) == 1  # one filtered-HNSW rerun, no exact rerun needed
@@ -463,10 +465,8 @@ def test_over_fetch_that_comes_up_short_reruns_with_filtered_hnsw(
 
 
 @needs_vss
-def test_the_exact_fallback_setting_keeps_the_v0_9_behaviour(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend, exact_backend, plan, q, near = _far_filter_case(fallback="exact")
+def test_a_short_over_fetch_defaults_to_exact_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend, exact_backend, plan, q, _ = _far_filter_case()
     calls = _count_filtered_searches(monkeypatch)
     hits = backend.query(plan, q)
     assert calls == []
@@ -477,7 +477,7 @@ def test_the_exact_fallback_setting_keeps_the_v0_9_behaviour(
 def test_short_multi_column_over_fetch_goes_directly_to_exact_search(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend, exact, plan, q, _ = _far_filter_case(extra_filter=" AND bucket < 100")
+    backend, exact, plan, q, _ = _far_filter_case("filtered", extra_filter=" AND bucket < 100")
     calls = _count_filtered_searches(monkeypatch)
 
     hits = backend.query(plan, q)
@@ -490,7 +490,7 @@ def test_short_multi_column_over_fetch_goes_directly_to_exact_search(
 def test_a_short_filtered_rerun_falls_back_to_exact_search(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend, exact_backend, plan, q, near = _far_filter_case()
+    backend, exact_backend, plan, q, _ = _far_filter_case("filtered")
     calls = _count_filtered_searches(monkeypatch, limit=3)  # the rerun finds only 3 rows
     hits = backend.query(plan, q)
     assert len(calls) == 1
@@ -928,14 +928,15 @@ def test_the_float_scan_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> No
 
 @needs_vss
 def test_a_short_index_search_reruns_with_the_float_scan(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend, exact_backend, plan, q, _ = _far_filter_case()
-    _count_filtered_searches(monkeypatch, limit=3)  # filtered HNSW comes up short too
+    backend, exact_backend, plan, q, _ = _far_filter_case("filtered")
+    filtered_calls = _count_filtered_searches(monkeypatch, limit=3)
     calls: list[int] = []
     real = duckdb_backend._float_exact_sql
     monkeypatch.setattr(
         duckdb_backend, "_float_exact_sql", lambda *a, **kw: calls.append(1) or real(*a, **kw)
     )
     assert backend.query(plan, q) == exact_backend.query(plan, q)
+    assert filtered_calls == [1]
     assert calls == [1]
 
 
