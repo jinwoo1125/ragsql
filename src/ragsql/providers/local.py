@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -62,23 +63,25 @@ class LocalEmbeddingProvider:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_model_cache()
         self.batch_size = batch_size
         self._models: dict[str, Any] = {}  # ONNX session start-up is slow: load once per name
+        self._lock = threading.Lock()
 
     def _load(self, name: str) -> Any:
-        model = self._models.get(name)
-        if model is not None:
-            return model
-        from fastembed import TextEmbedding
+        with self._lock:
+            model = self._models.get(name)
+            if model is not None:
+                return model
+            from fastembed import TextEmbedding
 
-        try:
-            model = TextEmbedding(name, cache_dir=str(self.cache_dir))
-        except Exception as exc:  # unknown model, no network on first use, corrupt cache
-            raise RuntimeError(
-                f"could not load local embedding model {name!r} (cache: {self.cache_dir}). "
-                "The first use downloads it, so it needs network access once; set "
-                f"FASTEMBED_CACHE_PATH to use another cache. Cause: {exc}"
-            ) from exc
-        self._models[name] = model
-        return model
+            try:
+                model = TextEmbedding(name, cache_dir=str(self.cache_dir))
+            except Exception as exc:  # unknown model, no network on first use, corrupt cache
+                raise RuntimeError(
+                    f"could not load local embedding model {name!r} (cache: {self.cache_dir}). "
+                    "The first use downloads it, so it needs network access once; set "
+                    f"FASTEMBED_CACHE_PATH to use another cache. Cause: {exc}"
+                ) from exc
+            self._models[name] = model
+            return model
 
     def embed(
         self,

@@ -329,17 +329,84 @@ def test_http_error_body_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     import io
     import urllib.error
 
-    from ragsql.providers.openai_compat import _post_json
+    from ragsql.providers import openai_compat
 
-    def fake_urlopen(req: Any, timeout: float) -> Any:
+    closed: list[bool] = []
+    read_sizes: list[int | None] = []
+
+    class _TrackedBody(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            read_sizes.append(size)
+            return super().read(size)
+
+        def close(self) -> None:
+            closed.append(True)
+            super().close()
+
+    def fake_open(req: Any, timeout: float) -> Any:
         _ = timeout
         raise urllib.error.HTTPError(
-            req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"message":"model not found"}')
+            req.full_url, 400, "Bad Request", {}, _TrackedBody(b'{"message":"model not found"}')
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(openai_compat._OPENER, "open", fake_open)
     with pytest.raises(RuntimeError, match=r"HTTP 400 from http://x/rerank: .*model not found"):
-        _post_json("http://x/rerank", {})
+        openai_compat._post_json("http://x/rerank", {})
+    assert read_sizes == [4096]
+    assert closed == [True]
+
+
+def test_redirect_handler_blocks_cross_origin_and_downgrade() -> None:
+    import urllib.request
+
+    from ragsql.providers.openai_compat import _SameOriginRedirectHandler
+
+    handler = _SameOriginRedirectHandler()
+    req = urllib.request.Request("https://api.example.com/v1/embeddings", data=b"{}", method="POST")
+    for bad_target in (
+        "https://evil.example.com/v1/embeddings",
+        "http://api.example.com/v1/embeddings",
+        "https://api.example.com:8443/v1/embeddings",
+        "ftp://api.example.com/v1/embeddings",
+    ):
+        with pytest.raises(RuntimeError, match="cross-origin redirect"):
+            handler.redirect_request(req, None, 302, "Found", {}, bad_target)
+
+    # Same-origin redirect is permitted.
+    ok = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://api.example.com/v1/embeddings/"
+    )
+    assert ok is not None and ok.full_url == "https://api.example.com/v1/embeddings/"
+
+
+def test_provider_response_schema_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ragsql.providers import HTTPRerankerProvider
+
+    embedder = OpenAICompatEmbeddingProvider(base_url="http://localhost:11434/v1")
+    for bad_payload in (
+        {},
+        {"data": []},
+        {"data": [{"index": 0, "embedding": [1.0]}, {"index": 0, "embedding": [2.0]}]},
+        {"data": [{"index": True, "embedding": [1.0]}]},
+        {"data": [{"index": 0, "embedding": [float("nan")]}]},
+    ):
+        monkeypatch.setattr(
+            "ragsql.providers.openai_compat._post_json",
+            lambda *a, p=bad_payload, **kw: p,
+        )
+        with pytest.raises(RuntimeError):
+            embedder.embed(["a"] if len(bad_payload.get("data", [1])) == 1 else ["a", "b"])
+
+    reranker = HTTPRerankerProvider(base_url="http://localhost:8000/v1", default_model="m")
+    _fake_rerank_api(
+        monkeypatch,
+        [{"index": 0, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.5}],
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        reranker.rerank("q", ["a", "b"], top_k=2)
+    monkeypatch.setattr("ragsql.providers.openai_compat._post_json", lambda *a, **kw: {})
+    with pytest.raises(RuntimeError, match="no results"):
+        reranker.rerank("q", ["a"], top_k=1)
 
 
 def test_engine_routes_rerank_model_to_http_reranker(monkeypatch: pytest.MonkeyPatch) -> None:

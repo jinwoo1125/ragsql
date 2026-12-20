@@ -57,6 +57,15 @@ class ParseError(ValueError):
         super().__init__(f"Syntax error{location}: {message}")
 
 
+def quote_sql_string(value: str) -> str:
+    """Quote a string as a RAGSQL single-quoted literal.
+
+    Backslashes are escaped before single quotes so the grammar's `\\'` / `\\\\`
+    escapes never swallow the closing quote or alter literal backslashes.
+    """
+    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
 def _unquote_sql_string(raw: str) -> str:
     """Undo `''`, `\\'` and `\\\\` escapes; any other backslash is kept as written.
 

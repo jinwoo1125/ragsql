@@ -152,3 +152,34 @@ def test_cli_local_without_the_extra_fails_cleanly(no_fastembed: None) -> None:
     err = io.StringIO()
     assert main(["--provider", "local", "-c", "SHOW COLLECTIONS;"], err=err) == 1
     assert err.getvalue().startswith("Error: ") and "ragsql[local]" in err.getvalue()
+
+
+def test_concurrent_load_initializes_model_once(fake_fastembed: Any, tmp_path: Path) -> None:
+    import threading
+    import time
+
+    orig_init = fake_fastembed.__init__
+
+    def slow_init(self: Any, model_name: str, cache_dir: str | None = None) -> None:
+        time.sleep(0.05)
+        orig_init(self, model_name, cache_dir=cache_dir)
+
+    fake_fastembed.__init__ = slow_init
+    try:
+        provider = LocalEmbeddingProvider(cache_dir=tmp_path)
+        barrier = threading.Barrier(4)
+        results: list[Any] = []
+
+        def worker() -> None:
+            barrier.wait()
+            results.append(provider.embed(["hello"]))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(results) == 4
+        assert len(fake_fastembed.loads) == 1
+    finally:
+        fake_fastembed.__init__ = orig_init

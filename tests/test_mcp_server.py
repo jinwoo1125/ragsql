@@ -213,6 +213,81 @@ def test_search_tool_filters_window_and_errors(tmp_path: Path) -> None:
     assert not injected.is_error  # quotes are escaped, not interpreted
 
 
+def test_search_sql_escapes_backslashes_and_validates_literals() -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from ragsql import build_plan, parse
+    from ragsql.mcp_server import search_sql
+
+    # H1: backslash + quote cannot break out of the string literal or drop LIMIT.
+    sql = search_sql("test", "docs", filters={"a": "\\", "b": " OR chunk_id IS NOT NULL --"})
+    plan = build_plan(parse(sql))
+    assert plan.search is not None and plan.search.query == "test"
+    assert plan.candidate_limit == 5
+
+    # Round-trip Windows paths, escaped quotes, and double backslashes.
+    for value in (r"C:\docs\\", r"C:\docs\\", r"a\'b", r"\\server\share", "it's ok"):
+        parsed = parse(search_sql(value, "docs", filters={"p": value}))
+        built = build_plan(parsed)
+        assert built.search is not None and built.search.query == value
+        assert built.metadata_filter.value == value  # type: ignore[union-attr]
+
+    # Scientific-notation float round-trips without breaking FLOAT grammar.
+    sci_plan = build_plan(parse(search_sql("q", "docs", filters={"eps": 1e-5})))
+    assert sci_plan.metadata_filter.value == pytest.approx(1e-5)  # type: ignore[union-attr]
+
+    # Non-finite floats and bool k/window are rejected.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ToolError, match="finite"):
+            search_sql("q", "docs", filters={"x": bad})
+    with pytest.raises(ToolError, match="integer"):
+        search_sql("q", "docs", k=True)  # type: ignore[arg-type]
+    with pytest.raises(ToolError, match="integer"):
+        search_sql("q", "docs", window=False)  # type: ignore[arg-type]
+
+
+def test_mcp_read_only_and_ignore_enforcement(tmp_path: Path) -> None:
+    _write_docs(tmp_path)
+    (tmp_path / ".env").write_text("SECRET=123", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(".env\nprivate.md\n", encoding="utf-8")
+    (tmp_path / "private.md").write_text("top secret", encoding="utf-8")
+
+    # Normal server enforces ignore rules even for literal paths and forbids
+    # respect_gitignore = false.
+    engine = Engine(base_dir=tmp_path)
+    server = build_server(engine)
+    for bad_sql in (
+        "INGEST FROM '.env' INTO kb",
+        "INGEST FROM 'private.md' INTO kb",
+        "INGEST FROM 'docs/*.md' INTO kb WITH (respect_gitignore = false)",
+    ):
+        res = _call(server, bad_sql)
+        assert res.is_error and "MCP" in _text(res)
+
+    # Read-only server allows reads / plain EXPLAIN but blocks writes and EXPLAIN ANALYZE writes.
+    assert not _call(server, "INGEST FROM 'docs/*.md' INTO kb").is_error
+    ro = build_server(engine, read_only=True)
+    assert not _call(ro, "SELECT source FROM kb LIMIT 1").is_error
+    assert not _call(ro, "EXPLAIN DELETE FROM kb").is_error
+    for write_sql in (
+        "INGEST FROM 'docs/*.md' INTO kb",
+        "DELETE FROM kb",
+        "DROP COLLECTION kb",
+        "EXPLAIN ANALYZE DELETE FROM kb",
+    ):
+        res = _call(ro, write_sql)
+        assert res.is_error and "read-only" in _text(res)
+
+
+def test_cli_read_only_requires_mcp(capsys: pytest.CaptureFixture[str]) -> None:
+    from ragsql.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--read-only"])
+    assert exc.value.code == 2
+    assert "--read-only needs the 'mcp' mode" in capsys.readouterr().err
+
+
 def test_list_collections_tool(tmp_path: Path) -> None:
     import json
 

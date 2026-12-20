@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from ragsql.engine import Engine, QueryResult
+from ragsql.parser import quote_sql_string
 
 DOCS_DIR = Path(__file__).parent / "docs"
 COLLECTION = "demo_handbook"
@@ -80,7 +81,7 @@ def run_demo(engine: Engine, embedder_label: str, *, local: bool, out: TextIO) -
         for label, predicate in (("KEYWORD MATCH", "KEYWORD MATCH"), ("SIMILAR TO", "SIMILAR TO")):
             sql = (
                 f"SELECT source, SCORE() AS score FROM {COLLECTION} "
-                f"WHERE content {predicate} '{query.replace(chr(39), chr(39) * 2)}' LIMIT 3"
+                f"WHERE content {predicate} {quote_sql_string(query)} LIMIT 3"
             )
             say(f"   {label}:")
             say(_ranked(_top(engine, sql), expected))

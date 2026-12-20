@@ -41,6 +41,7 @@ from ragsql.planner import (
 
 INDEX_HTML = Path(__file__).parent / "index.html"
 API_HEADER = "X-Ragsql-Ui"
+MAX_BODY_BYTES = 1_048_576  # 1 MiB
 _WRITES = (IngestPlan, DeletePlan, DropCollectionPlan, VectorIndexPlan)
 
 
@@ -242,17 +243,46 @@ def make_server(app: UIApp, port: int = 8765) -> ThreadingHTTPServer:
 
         def _serve(self, method: str) -> None:
             bound = self.server.server_address[1]
-            if self.headers.get("Host", "") not in _allowed_hosts(bound):
+            path = self.path.split("?")[0]
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            if headers.get("host", "") not in _allowed_hosts(bound):
                 status, ctype, body = (
                     HTTPStatus.FORBIDDEN,
                     "application/json",
                     _dumps({"error": "unexpected Host header"}),
                 )
+            elif path.startswith("/api/") and headers.get(API_HEADER.lower()) != "1":
+                status, ctype, body = (
+                    HTTPStatus.FORBIDDEN,
+                    "application/json",
+                    _dumps({"error": f"API calls need the {API_HEADER} header"}),
+                )
             else:
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length) if length else b""
-                headers = {k.lower(): v for k, v in self.headers.items()}
-                status, ctype, body = app.handle(method, self.path.split("?")[0], headers, raw)
+                raw_len = headers.get("content-length")
+                try:
+                    length = int(raw_len) if raw_len is not None and raw_len != "" else 0
+                except ValueError:
+                    status, ctype, body = (
+                        HTTPStatus.BAD_REQUEST,
+                        "application/json",
+                        _dumps({"error": "invalid Content-Length header"}),
+                    )
+                else:
+                    if length < 0:
+                        status, ctype, body = (
+                            HTTPStatus.BAD_REQUEST,
+                            "application/json",
+                            _dumps({"error": "invalid Content-Length header"}),
+                        )
+                    elif length > MAX_BODY_BYTES:
+                        status, ctype, body = (
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            "application/json",
+                            _dumps({"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}),
+                        )
+                    else:
+                        raw = self.rfile.read(length) if length else b""
+                        status, ctype, body = app.handle(method, path, headers, raw)
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
