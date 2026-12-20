@@ -201,6 +201,17 @@ after top-k. The second merges per-collection rankings with RRF. Vector and hybr
 search require matching embedding models and dimensions across collections.
 See the [language specification](docs/spec.md) for the JOIN and fusion rules.
 
+### Semantic exclusion
+
+```sql
+SELECT source, SCORE() FROM kb
+WHERE content SIMILAR TO 'async Python APIs'
+  AND content NOT SIMILAR TO 'Django Celery workers'
+LIMIT 10;
+```
+
+Attach one exclusion to a positive `SIMILAR TO` with `AND`. A chunk qualifies when its positive cosine exceeds its negative cosine by more than `delta`. Results rank by the positive score. The default margin is `0.0`. append `(delta = 0.05)` to the exclusion to tighten it. Indexed searches use an exact scan if over-fetch returns too few eligible chunks. `EXPLAIN ANALYZE` shows the path taken, and Python's `debug=True` includes the exclusion score and margin.
+
 ### Async execution
 
 `AsyncEngine` accepts the same constructor options as `Engine`, or an existing engine.
@@ -264,7 +275,7 @@ INGEST FROM 'examples/sample_docs/*.md' INTO kb
   WITH METADATA (category = 'policy', year = 2026)
   SYNC;
 
--- Metadata filters + one search predicate, then rerank and widen the context.
+-- Metadata filters + a positive search predicate, then rerank and widen the context.
 SELECT chunk_id, source, SCORE() AS score
 FROM kb
 WHERE year >= 2025

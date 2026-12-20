@@ -200,6 +200,17 @@ WHERE content HYBRID MATCH '출장비' LIMIT 5;
 둘째 쿼리는 컬렉션별 순위를 RRF로 병합합니다. 벡터와 하이브리드 검색은 모든
 컬렉션의 임베딩 모델과 차원이 같아야 합니다. [언어 명세](docs/spec.md)에 조인과 병합 규칙이 있습니다.
 
+### 시맨틱 배제
+
+```sql
+SELECT source, SCORE() FROM kb
+WHERE content SIMILAR TO '비동기 Python API'
+  AND content NOT SIMILAR TO '장고 Celery 작업 큐'
+LIMIT 10;
+```
+
+`SIMILAR TO`에 배제어 하나를 `AND`로 결합합니다. 긍정 질의와 배제어에 대한 코사인 유사도의 차이가 `delta`를 초과하는 청크만 남기고 긍정 점수로 정렬합니다. 기본값은 `0.0`이며, 배제어 뒤에 `(delta = 0.05)`를 적으면 마진을 높일 수 있습니다. 인덱스에서 후보가 부족하면 정확 스캔을 사용합니다. `EXPLAIN ANALYZE`는 실제 검색 경로를, Python의 `debug=True`는 배제 점수와 마진을 함께 보여 줍니다.
+
 ### 비동기 실행
 
 `AsyncEngine`에는 `Engine`과 같은 생성 옵션이나 기존 엔진을 넘길 수 있습니다.
@@ -282,7 +293,7 @@ CREATE VECTOR INDEX ON kb;
 | 기능 | 문법 | 설명 |
 | :--- | :--- | :--- |
 | 메타데이터 필터 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN (...)`, `IS [NOT] NULL`, `[NOT] LIKE`, `AND` / `OR` / `NOT`, `( )` | 키가 없으면 `IS NULL`을 뺀 모든 필터가 거짓입니다. `LIKE`는 대소문자를 구분하고 문자열 값에만 적용됩니다: `%`는 0개 이상의 문자, `_`는 한 문자, `\`는 이스케이프. `NOT (k = 'x')`는 `k`가 없는 청크도 포함하지만 `k != 'x'`는 포함하지 않습니다. |
-| 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
+| 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 긍정 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `SIMILAR TO`에는 `NOT SIMILAR TO` 하나를 붙일 수 있습니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |

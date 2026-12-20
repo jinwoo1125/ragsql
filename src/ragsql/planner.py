@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeAlias, cast
 
@@ -72,6 +73,12 @@ class IngestPlan:
 
 
 @dataclass(frozen=True)
+class SemanticExclusion:
+    query: str
+    delta: float = 0.0
+
+
+@dataclass(frozen=True)
 class SelectPlan:
     collection: str
     projections: tuple[Projection, ...]
@@ -94,6 +101,7 @@ class SelectPlan:
     other_collections: tuple[str, ...] = ()
     join: SemiJoinPredicate | None = None
     join_columns: tuple[str, ...] = ()
+    exclusion: SemanticExclusion | None = None
 
 
 @dataclass(frozen=True)
@@ -258,7 +266,7 @@ def _plan_tabular(options: dict[str, ScalarValue]) -> TabularOptions | None:
 
 def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: bool) -> SelectPlan:
     stmt, join, join_columns = _plan_join(stmt)
-    metadata_filter, search = _split_where(stmt.where)
+    metadata_filter, search, exclusion = _split_where(stmt.where)
     vector_weight, bm25_weight, hybrid_fusion, rrf_k = _hybrid_options(search)
 
     if stmt.limit is not None and stmt.limit <= 0:
@@ -279,6 +287,9 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
     expand_window = stmt.expand_window
     if expand_window is not None and (type(expand_window) is not int or expand_window < 1):
         raise PlanError(f"EXPAND WINDOW must be a positive integer, got {expand_window!r}")
+
+    if exclusion is not None and expand_window is not None:
+        raise PlanError("NOT SIMILAR TO cannot be combined with EXPAND WINDOW")
 
     other_collections = tuple(c.lower() for c in stmt.other_collections)
     if other_collections:
@@ -306,7 +317,7 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
 
     filter_mode: Literal["prefilter", "postfilter"] | None = None
     if metadata_filter is not None and search is not None:
-        filter_mode = "prefilter" if optimize else "postfilter"
+        filter_mode = "prefilter" if optimize or exclusion is not None else "postfilter"
         if optimize:
             rules.append("metadata_prefilter_pushdown")
 
@@ -321,8 +332,18 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
     if other_collections:
         rules.append("multi_collection_merge")
 
+    if exclusion is not None:
+        rules.append("semantic_exclusion")
+
     # JOIN tables can change outside the engine, and cache entries are owned by one collection.
-    use_semantic_cache = optimize and search is not None and join is None and not other_collections
+    # A cached positive neighborhood need not preserve an exclusion's strict margin.
+    use_semantic_cache = (
+        optimize
+        and search is not None
+        and join is None
+        and not other_collections
+        and exclusion is None
+    )
     if use_semantic_cache:
         rules.append("semantic_cache_lookup")
 
@@ -360,6 +381,7 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
         other_collections=other_collections,
         join=join,
         join_columns=join_columns,
+        exclusion=exclusion,
     )
 
 
@@ -433,7 +455,7 @@ def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
         if _count_rag(stmt.where) > 0:
             raise PlanError(
                 "DELETE supports metadata filters only; SIMILAR TO, KEYWORD MATCH and "
-                "HYBRID MATCH are not allowed in its WHERE"
+                "HYBRID MATCH and NOT SIMILAR TO are not allowed in its WHERE"
             )
         _validate_filter(stmt.where)
     return DeletePlan(collection=stmt.collection.lower(), metadata_filter=stmt.where)
@@ -442,7 +464,12 @@ def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
 def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskPlan:
     context = _plan_select(stmt.context, optimize, adaptive_rerank)
     rules = context.applied_rules
-    use_cache = optimize and context.join is None and not context.other_collections
+    use_cache = (
+        optimize
+        and context.join is None
+        and not context.other_collections
+        and context.exclusion is None
+    )
     if use_cache and "semantic_cache_lookup" not in rules:
         rules += ("semantic_cache_lookup",)
     return AskPlan(
@@ -455,19 +482,27 @@ def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskP
     )
 
 
-def _split_where(where: Predicate | None) -> tuple[Predicate | None, RagPredicate | None]:
-    """Split WHERE into (metadata filter, RAG predicate), enforcing v0.1 constraints."""
+def _split_where(
+    where: Predicate | None,
+) -> tuple[Predicate | None, RagPredicate | None, SemanticExclusion | None]:
+    """Separate the top-level search and its optional exclusion from metadata."""
     if where is None:
-        return None, None
-    if _count_rag(where) > 1:
+        return None, None, None
+    exclusions = _count_rag(where, kind="exclude")
+    if _count_rag(where) - exclusions > 1:
         raise PlanError("At most one RAG search predicate is allowed per SELECT")
+    if exclusions > 1:
+        raise PlanError("At most one NOT SIMILAR TO predicate is allowed per SELECT")
 
-    conjuncts = _flatten_and(where)
     search: RagPredicate | None = None
+    negative: RagPredicate | None = None
     filters: list[Predicate] = []
-    for pred in conjuncts:
+    for pred in _flatten_and(where):
         if isinstance(pred, RagPredicate):
-            search = pred
+            if pred.kind == "exclude":
+                negative = pred
+            else:
+                search = pred
         elif isinstance(pred, NotExpr) and _count_rag(pred) > 0:
             raise PlanError("A RAG search predicate cannot be negated with NOT")
         elif _count_rag(pred) > 0:
@@ -484,11 +519,28 @@ def _split_where(where: Predicate | None) -> tuple[Predicate | None, RagPredicat
             f"RAG search predicates only support the 'content' column, got {search.column!r}"
         )
 
+    exclusion = None
+    if negative is not None:
+        if search is None or search.kind != "similar":
+            raise PlanError("NOT SIMILAR TO requires a positive SIMILAR TO predicate joined by AND")
+        if negative.column != "content":
+            raise PlanError("NOT SIMILAR TO only supports the 'content' column")
+        if negative.options.keys() - {"delta"}:
+            raise PlanError("NOT SIMILAR TO supports only the delta option")
+        raw_delta = negative.options.get("delta", 0.0)
+        try:
+            delta = float(raw_delta) if type(raw_delta) in (int, float) else math.nan
+        except OverflowError:
+            delta = math.inf
+        if not math.isfinite(delta):
+            raise PlanError("NOT SIMILAR TO delta must be a finite number")
+        exclusion = SemanticExclusion(negative.query, delta)
+
     if not filters:
-        return None, search
+        return None, search, exclusion
     if len(filters) == 1:
-        return filters[0], search
-    return BoolExpr(op="AND", operands=tuple(filters)), search
+        return filters[0], search, exclusion
+    return BoolExpr(op="AND", operands=tuple(filters)), search, exclusion
 
 
 def _flatten_and(pred: Predicate) -> list[Predicate]:
@@ -497,13 +549,13 @@ def _flatten_and(pred: Predicate) -> list[Predicate]:
     return [pred]
 
 
-def _count_rag(pred: Predicate) -> int:
+def _count_rag(pred: Predicate, *, kind: str | None = None) -> int:
     if isinstance(pred, RagPredicate):
-        return 1
+        return int(kind is None or pred.kind == kind)
     if isinstance(pred, BoolExpr):
-        return sum(_count_rag(p) for p in pred.operands)
+        return sum(_count_rag(p, kind=kind) for p in pred.operands)
     if isinstance(pred, NotExpr):
-        return _count_rag(pred.operand)
+        return _count_rag(pred.operand, kind=kind)
     return 0
 
 

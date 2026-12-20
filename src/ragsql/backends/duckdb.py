@@ -357,6 +357,55 @@ def _overfetch_sql(
     return sql, params
 
 
+def _exclusion_sql(plan: SelectPlan, id_count: int | None = None) -> tuple[str, list[Any]]:
+    """Verify the strict relative margin in DOUBLE, keeping the positive score for ranking."""
+    assert plan.exclusion is not None
+    table = f'"{_table_name(plan.collection)}"'
+    filters = []
+    params: list[Any] = []
+    if plan.metadata_filter is not None:
+        clause, params = _compile_predicate(plan.metadata_filter)
+        filters.append(clause)
+    if id_count is not None:
+        filters.append(_rescore_id_filter(id_count))
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    limit = " LIMIT ?" if plan.candidate_limit is not None else ""
+    sql = (
+        f"WITH scores AS (SELECT rowid AS _rid, {_FULL_COLUMNS}, "
+        "list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _p, "
+        "list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _n "
+        f"FROM {table}{where}), normalized AS ("
+        f"SELECT _rid, {_FULL_COLUMNS}, "
+        "CASE WHEN isfinite(_p) THEN _p ELSE 0.0 END AS pos, "
+        "CASE WHEN isfinite(_n) THEN _n ELSE 0.0 END AS neg FROM scores) "
+        f"SELECT {_FULL_COLUMNS}, pos, neg FROM normalized "
+        f"WHERE pos - neg > ? ORDER BY pos DESC, _rid ASC{limit}"
+    )
+    return sql, params
+
+
+def _float_exclusion_sql(plan: SelectPlan, dim: int, typed: TypedKeys) -> tuple[str, list[Any]]:
+    """Keep every possibly eligible row near or above the guaranteed kth score (#112)."""
+    where = ""
+    params: list[Any] = []
+    if plan.metadata_filter is not None:
+        clause, params = _compile_predicate(plan.metadata_filter, typed)
+        where = f" WHERE {clause}"
+    vec = f"CAST(? AS FLOAT[{dim}])"
+    sql = (
+        "WITH approx AS MATERIALIZED (SELECT chunk_id, "
+        f"array_cosine_similarity(e, {vec}) AS pos, array_cosine_similarity(e, {vec}) AS neg "
+        f"FROM {_vec_table(plan.collection)}{where}), cutoff AS ("
+        "SELECT CASE WHEN count(*) = ? THEN min(pos) END AS bound FROM ("
+        "SELECT pos FROM approx WHERE isfinite(pos) AND isfinite(neg) "
+        "AND CAST(pos AS DOUBLE) - neg > ? ORDER BY pos DESC LIMIT ?)) "
+        "SELECT chunk_id FROM approx, cutoff "
+        "WHERE NOT COALESCE(isfinite(pos) AND isfinite(neg), FALSE) "
+        "OR (CAST(pos AS DOUBLE) - neg > ? AND (bound IS NULL OR pos >= bound - ?))"
+    )
+    return sql, params
+
+
 def _postings_rows(
     chunks: Sequence[tuple[str, str, str]],
 ) -> tuple[list[str], list[str], list[str], list[int], list[int]]:
@@ -1669,10 +1718,99 @@ class DuckDBBackend:
         ).fetchall()
         return [self._row_to_hit(r, score=float(r[5])) for r in scored]
 
+    def _exclusion_candidates(self, plan: SelectPlan) -> int:
+        k = plan.candidate_limit
+        assert k is not None
+        return max(k, min(max(100, 10 * k), self.cost_config.hnsw_overfetch_max_candidates))
+
+    def query_excluding(
+        self, plan: SelectPlan, positive: Sequence[float], negative: Sequence[float]
+    ) -> tuple[list[SearchHit], str]:
+        """Search by positive cosine subject to an exact DOUBLE exclusion check."""
+        assert plan.exclusion is not None
+        if not self._collection_exists(plan.collection):
+            raise KeyError(f"Collection '{plan.collection}' does not exist")
+        dim = self.collection_embed_dim(plan.collection)
+        for vector in (positive, negative):
+            if dim is not None and len(vector) != dim:
+                raise ValueError(
+                    f"Embedding dimension mismatch for collection '{plan.collection}': "
+                    f"expected {dim}, got {len(vector)} (check your embedding provider/model)"
+                )
+        pos = [float(v) for v in positive]
+        neg = [float(v) for v in negative]
+        dim = self._hnsw_ready(plan)
+        k = plan.candidate_limit
+        if dim is not None and k is not None and any(pos) and self._ensure_shadow(plan.collection):
+            ann, _ = _ann_sql(plan, dim, with_filter=False)
+            m = self._exclusion_candidates(plan)
+            ids = [str(r[0]) for r in self._conn.execute(ann, [pos, m]).fetchall()]
+            hits = self._rescore_exclusion(plan, pos, neg, ids)
+            if len(hits) >= k:
+                return hits, f"HNSW over-fetch (candidates={m}) + DOUBLE margin"
+            if self.cost_config.hnsw_float_exact_scan:
+                sql, params = _float_exclusion_sql(plan, dim, self._typed(plan.collection))
+                epsilon = _float_scan_margin(dim)
+                delta = plan.exclusion.delta
+                # The margin subtracts two cosines, so allow error on both sides.
+                ids = [
+                    str(r[0])
+                    for r in self._conn.execute(
+                        sql,
+                        [
+                            pos,
+                            neg,
+                            *params,
+                            k,
+                            delta + 2 * epsilon,
+                            k,
+                            delta - 2 * epsilon,
+                            epsilon,
+                        ],
+                    ).fetchall()
+                ]
+                return (
+                    self._rescore_exclusion(plan, pos, neg, ids),
+                    f"HNSW over-fetch (candidates={m}) → FLOAT32 exact fallback + DOUBLE margin",
+                )
+            return (
+                self._rescore_exclusion(plan, pos, neg),
+                f"HNSW over-fetch (candidates={m}) → DOUBLE exact fallback + margin",
+            )
+        return self._rescore_exclusion(plan, pos, neg), "DOUBLE exact scan + margin"
+
+    def _rescore_exclusion(
+        self, plan: SelectPlan, pos: list[float], neg: list[float], ids: list[str] | None = None
+    ) -> list[SearchHit]:
+        assert plan.exclusion is not None
+        if ids is not None and not ids:
+            return []
+        sql, params = _exclusion_sql(plan, len(ids) if ids is not None else None)
+        args = [pos, neg, *params]
+        if ids is not None:
+            args.append(ids)
+        args.append(plan.exclusion.delta)
+        if plan.candidate_limit is not None:
+            args.append(plan.candidate_limit)
+        return [
+            replace(self._row_to_hit(r, score=r[5]), exclusion_scores=(r[5], r[6]))
+            for r in self._conn.execute(sql, args).fetchall()
+        ]
+
     def explain_delete_sql(self, plan: DeletePlan) -> str:
         return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
 
     def explain_sql(self, plan: SelectPlan) -> str:
+        if plan.exclusion is not None:
+            dim = self._hnsw_ready(plan)
+            if dim is None:
+                return _exclusion_sql(plan)[0]
+            return "; ".join(
+                (
+                    _ann_sql(plan, dim, with_filter=False)[0],
+                    _exclusion_sql(plan, self._exclusion_candidates(plan))[0],
+                )
+            )
         route = self._hnsw_route(plan)
         if route is not None and route[1] == "overfetch":
             return _overfetch_sql(plan, route[0], typed=self._typed(plan.collection))[0]
@@ -1686,6 +1824,17 @@ class DuckDBBackend:
 
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
+        if plan.exclusion is not None:
+            if self._hnsw_ready(plan) is not None:
+                m = self._exclusion_candidates(plan)
+                fallback = (
+                    "FLOAT32 exact + DOUBLE margin"
+                    if self.cost_config.hnsw_float_exact_scan
+                    else "DOUBLE exact margin"
+                )
+                return f"HNSW over-fetch (candidates={m}) + DOUBLE margin; fallback: {fallback}"
+            prefix = "pre-search semijoin + " if plan.join is not None else ""
+            return prefix + "DOUBLE exact scan + margin"
         if plan.join is not None:
             scan = self._exact_path(plan)
             return f"pre-search semijoin + {scan or 'exact scan'}"
@@ -1878,6 +2027,8 @@ class DuckDBBackend:
             raise KeyError(f"Collection '{plan.collection}' does not exist")
         if plan.join is not None and plan.filter_mode != "prefilter":
             raise PlanError("JOIN requires prefiltering")
+        if plan.exclusion is not None:
+            raise PlanError("NOT SIMILAR TO requires query_excluding with both embeddings")
 
         search = plan.search
         use_postings = self._uses_postings(plan)

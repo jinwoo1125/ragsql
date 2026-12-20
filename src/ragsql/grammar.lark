@@ -50,6 +50,7 @@ bool_factor: "NOT"i bool_factor -> not_expr
            | comparison
 
 rag_predicate: IDENT "SIMILAR"i "TO"i STRING -> similar_pred
+             | IDENT "NOT"i "SIMILAR"i "TO"i STRING ("(" kv_list ")")? -> exclude_pred
              | IDENT "KEYWORD"i "MATCH"i STRING -> keyword_pred
              | IDENT "HYBRID"i "MATCH"i STRING ("(" kv_list ")")? -> hybrid_pred
 
