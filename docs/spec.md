@@ -226,11 +226,14 @@ WITH CONTEXT (
     <select_statement>
 )
 [USING MODEL '<model>']
+[ABSTAIN BELOW <cosine>]
 [WITH CITATIONS];
 ```
 
 * 옵티마이저가 켜진 상태에서 `ASK`와 `SIMILAR TO`는 코사인 유사도 0.99 이상이며 숫자·코드 토큰(숫자를 포함한 코드, 밑줄로 연결한 식별자, 백틱으로 감싼 코드)이 순서대로 일치할 때 캐시를 재사용한다. `Engine(semantic_cache_threshold=...)`로 유사도 임계값을 조정할 수 있다.
 * 반환 결과: `answer` (생성된 답변), `citations` (`WITH CITATIONS` 지정 시 참조한 `chunk_id`, `source`, `score` 목록), `model`
+* `ABSTAIN BELOW`는 `SIMILAR TO` 컨텍스트에서만 쓸 수 있다. 유한한 코사인 임계값 `[-1, 1]`을 명시하며, 같은 값은 통과한다. 검색 직후 최고 코사인을 평가하므로 리랭크 점수와 순위 기반 결합 점수를 사용하지 않는다. 인덱스 경로에서는 실제로 검색된 후보가 기준이다.
+* 게이트를 쓰면 ASK와 컨텍스트 SELECT의 시맨틱 캐시를 우회한다. 점수가 기준 미만이거나 컨텍스트가 비면 `abstained=True`와 무응답 메시지를 반환하고 리랭킹·LLM 호출·인용을 생략한다. Python 결과의 `context_confidence`에는 최고 코사인을, `abstain_below`에는 지정한 기준을 남긴다. `Engine.execute(sql, abstain_below=...)` 및 `AsyncEngine.execute`에서도 SQL 절 대신 임계값을 전달할 수 있다.
 
 ### 3.4 `EXPLAIN` — 실행 계획 및 성능 프로파일링
 ```sql
@@ -441,6 +444,7 @@ expand_clause: "EXPAND" "WINDOW" literal   -- 1 이상의 정수만 플래너가
 ask_stmt: "ASK" STRING
           "WITH" "CONTEXT" "(" select_stmt ")"
           ("USING" "MODEL" STRING)?
+          ("ABSTAIN" "BELOW" literal)?
           ("WITH" "CITATIONS")?
 
 kv_list: kv_pair ("," kv_pair)*

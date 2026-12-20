@@ -13,7 +13,14 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, TypeAlias
 
-from ragsql.ast import ColumnExpr, IngestStatement, ScalarValue, ScoreExpr
+from ragsql.ast import (
+    AskStatement,
+    ColumnExpr,
+    ExplainStatement,
+    IngestStatement,
+    ScalarValue,
+    ScoreExpr,
+)
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
 from ragsql.chunker import is_in_root_document, load_report, matched_sync_sources
@@ -103,6 +110,19 @@ class AskResult:
     model: str
     citations: tuple[Citation, ...] = ()
     cache_hit: bool = False
+    abstained: bool = False
+    context_confidence: float | None = None
+    abstain_below: float | None = None
+
+
+@dataclass
+class _AbstentionGate:
+    threshold: float
+    confidence: float | None = None
+
+    @property
+    def abstained(self) -> bool:
+        return self.confidence is None or self.confidence < self.threshold
 
 
 @dataclass(frozen=True)
@@ -307,7 +327,12 @@ class Engine:
         self._async_closed = False
 
     def execute(
-        self, sql: str, *, optimize: bool | None = None, debug: bool = False
+        self,
+        sql: str,
+        *,
+        optimize: bool | None = None,
+        debug: bool = False,
+        abstain_below: float | None = None,
     ) -> ExecutionResult:
         """Parse, plan, optimize, and execute a RAGSQL statement.
 
@@ -315,10 +340,20 @@ class Engine:
         predicate: each row's vector, BM25 and first-stage (fused) score and its rank before
         and after `RERANK`. It runs extra component searches, so it is for inspection, not
         for production queries. Other statements ignore it.
+
+        `abstain_below` opts an ASK with SIMILAR TO context into a minimum cosine gate.
         """
         use_opt = self.optimize if optimize is None else optimize
         self._last_debug_ms = 0.0
         stmt = parse(sql)
+        if abstain_below is not None:
+            inner = stmt.statement if isinstance(stmt, ExplainStatement) else stmt
+            if not isinstance(inner, AskStatement):
+                raise PlanError("abstain_below is only available for ASK")
+            if inner.abstain_below is not None:
+                raise PlanError("Specify an abstention threshold in SQL or Python, once")
+            ask = replace(inner, abstain_below=abstain_below)
+            stmt = replace(stmt, statement=ask) if isinstance(stmt, ExplainStatement) else ask
         adaptive_rerank = self.adaptive_rerank
         if adaptive_rerank is None:
             adaptive_rerank = isinstance(self.reranker, MockRerankerProvider)
@@ -823,8 +858,11 @@ class Engine:
         trace: list[ExplainStep] | None,
         bypass_cache: bool = False,
         query_embedding: tuple[float, ...] | None = None,
+        gate: _AbstentionGate | None = None,
     ) -> tuple[QueryResult, list[SearchHit], tuple[float, ...] | None]:
-        options = dict(trace=trace, bypass_cache=bypass_cache, query_embedding=query_embedding)
+        options = dict(
+            trace=trace, bypass_cache=bypass_cache, query_embedding=query_embedding, gate=gate
+        )
         if plan.join is None:
             return self._select(plan, **options)
         snapshot = getattr(self.backend, "join_snapshot", None)
@@ -858,6 +896,7 @@ class Engine:
         trace: list[ExplainStep] | None,
         bypass_cache: bool,
         query_embedding: tuple[float, ...] | None,
+        gate: _AbstentionGate | None = None,
     ) -> tuple[QueryResult, list[SearchHit], tuple[float, ...] | None]:
         needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
         uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
@@ -949,6 +988,26 @@ class Engine:
             query_embedding = _embed_query()
 
         hits = self._retrieve(plan, query_embedding, trace, negative_embedding=negative_embedding)
+        if gate is not None:
+            t_gate = time.perf_counter()
+            if hits and math.isfinite(hits[0].score):
+                gate.confidence = hits[0].score
+            if trace is not None:
+                score = f"{gate.confidence:.6f}" if gate.confidence is not None else "no score"
+                decision = "abstain" if gate.abstained else "accept"
+                trace.append(
+                    ExplainStep(
+                        name="AskAbstentionGate",
+                        detail=(
+                            f"top cosine={score}, threshold={gate.threshold}, decision={decision}"
+                        ),
+                        duration_ms=_elapsed_ms(t_gate),
+                        input_count=len(hits),
+                        output_count=0 if gate.abstained else len(hits),
+                    )
+                )
+            if gate.abstained:
+                return QueryResult(columns=(), rows=()), [], query_embedding
         if plan.exclusion is not None:
             hits = [replace(hit, retrieval_rank=rank) for rank, hit in enumerate(hits, 1)]
 
@@ -1213,9 +1272,20 @@ class Engine:
             and plan.context.search.query == plan.question
             else None
         )
+        gate = _AbstentionGate(plan.abstain_below) if plan.abstain_below is not None else None
         _, context_hits, _ = self._execute_select(
-            plan.context, trace=trace, query_embedding=reuse_emb
+            plan.context, trace=trace, query_embedding=reuse_emb, gate=gate
         )
+
+        if gate is not None and gate.abstained:
+            return AskResult(
+                question=plan.question,
+                answer="Insufficient retrieved context to answer.",
+                model=model_name,
+                abstained=True,
+                context_confidence=gate.confidence,
+                abstain_below=gate.threshold,
+            )
 
         t_llm = time.perf_counter()
         answer = self.llm.generate(
@@ -1247,6 +1317,8 @@ class Engine:
             model=model_name,
             citations=citations,
             cache_hit=False,
+            context_confidence=gate.confidence if gate is not None else None,
+            abstain_below=plan.abstain_below,
         )
         if plan.use_semantic_cache and ask_embedding is not None:
             self._cache.put(
@@ -1700,11 +1772,28 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
                     detail="cosine >= threshold and protected tokens match",
                 )
             )
-        steps.extend(_describe_planned_steps(plan.context))
+        context_steps = _describe_planned_steps(plan.context)
+        if plan.abstain_below is not None:
+            last_retrieval = max(
+                i
+                for i, step in enumerate(context_steps)
+                if step.name in ("BackendRetrieval", "CollectionMerge")
+            )
+            context_steps.insert(
+                last_retrieval + 1,
+                ExplainStep(
+                    name="AskAbstentionGate",
+                    detail=f"top pre-rerank cosine must be >= {plan.abstain_below}",
+                ),
+            )
+        steps.extend(context_steps)
         steps.append(
             ExplainStep(
                 name="LLMGenerate",
-                detail=f"model={plan.model or 'default'}, citations={plan.with_citations}",
+                detail=(
+                    f"model={plan.model or 'default'}, citations={plan.with_citations}"
+                    + (", after passing gate" if plan.abstain_below is not None else "")
+                ),
             )
         )
         return steps

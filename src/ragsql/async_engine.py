@@ -34,14 +34,38 @@ class AsyncEngine:
             return method(*args, **kwargs)
 
     def _execute_sync(
-        self, sql: str, *, optimize: bool | None = None, debug: bool = False
+        self,
+        sql: str,
+        *,
+        optimize: bool | None = None,
+        debug: bool = False,
+        abstain_below: float | None = None,
     ) -> ExecutionResult:
+        if abstain_below is not None:
+            return self._call(
+                self._engine.execute,
+                sql,
+                optimize=optimize,
+                debug=debug,
+                abstain_below=abstain_below,
+            )
         return self._call(self._engine.execute, sql, optimize=optimize, debug=debug)
 
     async def execute(
-        self, sql: str, *, optimize: bool | None = None, debug: bool = False
+        self,
+        sql: str,
+        *,
+        optimize: bool | None = None,
+        debug: bool = False,
+        abstain_below: float | None = None,
     ) -> ExecutionResult:
-        return await asyncio.to_thread(self._execute_sync, sql, optimize=optimize, debug=debug)
+        return await asyncio.to_thread(
+            self._execute_sync,
+            sql,
+            optimize=optimize,
+            debug=debug,
+            abstain_below=abstain_below,
+        )
 
     async def ingest_table(
         self,

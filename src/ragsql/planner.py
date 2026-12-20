@@ -112,6 +112,7 @@ class AskPlan:
     with_citations: bool = False
     use_semantic_cache: bool = False
     applied_rules: tuple[str, ...] = ()  # ASK-level rules plus the context plan's rules
+    abstain_below: float | None = None
 
 
 @dataclass(frozen=True)
@@ -463,15 +464,33 @@ def _plan_delete(stmt: DeleteStatement) -> DeletePlan:
 
 def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskPlan:
     context = _plan_select(stmt.context, optimize, adaptive_rerank)
+    threshold = stmt.abstain_below
+    if threshold is not None:
+        if (
+            not isinstance(threshold, int | float)
+            or isinstance(threshold, bool)
+            or not (-1 <= threshold <= 1)
+        ):
+            raise PlanError("ABSTAIN BELOW requires a cosine threshold between -1 and 1")
+        if context.search is None or context.search.kind != "similar":
+            raise PlanError("ABSTAIN BELOW requires SIMILAR TO context retrieval")
+        context = replace(
+            context,
+            use_semantic_cache=False,
+            applied_rules=tuple(r for r in context.applied_rules if r != "semantic_cache_lookup"),
+        )
     rules = context.applied_rules
     use_cache = (
         optimize
         and context.join is None
         and not context.other_collections
         and context.exclusion is None
+        and threshold is None
     )
     if use_cache and "semantic_cache_lookup" not in rules:
         rules += ("semantic_cache_lookup",)
+    if threshold is not None:
+        rules += ("ask_abstention",)
     return AskPlan(
         question=stmt.question,
         context=context,
@@ -479,6 +498,7 @@ def _plan_ask(stmt: AskStatement, optimize: bool, adaptive_rerank: bool) -> AskP
         with_citations=stmt.with_citations,
         use_semantic_cache=use_cache,
         applied_rules=rules,
+        abstain_below=float(threshold) if threshold is not None else None,
     )
 
 

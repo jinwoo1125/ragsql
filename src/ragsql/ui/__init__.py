@@ -110,7 +110,7 @@ def result_json(result: ExecutionResult) -> dict[str, Any]:
             "result": result_json(result.result) if result.result is not None else None,
         }
     if isinstance(result, AskResult):
-        return {
+        answer = {
             "type": "answer",
             "question": result.question,
             "answer": result.answer,
@@ -118,6 +118,13 @@ def result_json(result: ExecutionResult) -> dict[str, Any]:
             "citations": [asdict(c) for c in result.citations],
             "cache_hit": result.cache_hit,
         }
+        if result.abstain_below is not None:
+            answer.update(
+                abstained=result.abstained,
+                context_confidence=result.context_confidence,
+                abstain_below=result.abstain_below,
+            )
+        return answer
     return {"type": "text", "text": format_result(result, truncate=False)}
 
 

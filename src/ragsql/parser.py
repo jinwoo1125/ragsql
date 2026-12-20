@@ -362,23 +362,30 @@ class _AstTransformer(Transformer[Token, Any]):
     def citations_flag(self, _items: list[Any]) -> tuple[str, bool]:
         return ("citations", True)
 
+    def abstention_clause(self, items: list[ScalarValue]) -> tuple[str, ScalarValue]:
+        return ("abstain_below", items[0])
+
     def ask_stmt(self, items: list[Any]) -> AskStatement:
         question = _unquote_sql_string(str(items[0]))
         context: SelectStatement = items[1]
         model: str | None = None
         with_citations = False
+        abstain_below: ScalarValue | None = None
 
         for tag, value in items[2:]:
             if tag == "model":
                 model = value
             elif tag == "citations":
                 with_citations = value
+            elif tag == "abstain_below":
+                abstain_below = value
 
         return AskStatement(
             question=question,
             context=context,
             model=model,
             with_citations=with_citations,
+            abstain_below=abstain_below,
         )
 
     # --- KV & Literals ---

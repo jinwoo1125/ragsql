@@ -84,8 +84,9 @@ rerank_clause: "RERANK"i ("BY"i STRING)? "TOP"i INT
 // Any literal, so 0, 1.5, TRUE or '2' reach the planner and fail there with a PlanError.
 expand_clause: "EXPAND"i "WINDOW"i literal
 
-ask_stmt: "ASK"i STRING "WITH"i "CONTEXT"i "(" select_stmt ")" model_clause? citations_flag?
+ask_stmt: "ASK"i STRING "WITH"i "CONTEXT"i "(" select_stmt ")" model_clause? abstention_clause? citations_flag?
 model_clause: "USING"i "MODEL"i STRING
+abstention_clause: "ABSTAIN"i "BELOW"i literal
 citations_flag: "WITH"i "CITATIONS"i
 
 kv_list: kv_pair ("," kv_pair)*

@@ -158,6 +158,7 @@ class AskStatement:
     context: SelectStatement
     model: str | None = None
     with_citations: bool = False
+    abstain_below: ScalarValue | None = None
 
 
 @dataclass(frozen=True)
