@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+### Added
+
+- Search a collection with a regular DuckDB table using a pre-search semijoin. Project matched relation columns after top-k, and inspect the join in `EXPLAIN`. ([#78](https://github.com/jinwoo1125/ragsql/issues/78))
+- Search multiple collections in one statement. `SIMILAR TO` merges raw cosine scores. Keyword and hybrid search use RRF across collection rankings. Vector and hybrid queries require a common embedding model and dimension. ([#78](https://github.com/jinwoo1125/ragsql/issues/78))
+- Ingest CSV, Parquet, and DataFrames through Python and SQL. Explicit row IDs support repeatable upserts. Long cells reuse `CHUNK BY`, and `SYNC` removes stale rows in the requested scope. ([#125](https://github.com/jinwoo1125/ragsql/pull/125))
+- Run SQL, ingestion and cache operations from async Python with `AsyncEngine`. The `ragsql[langchain]` and `ragsql[llamaindex]` extras expose native synchronous and asynchronous retrievers. ([#126](https://github.com/jinwoo1125/ragsql/pull/126))
 
 ### Changed defaults
 
@@ -9,6 +16,11 @@
 ### Fixes
 
 - Filters that read several shadow-table columns use over-fetch or exact search. `EXPLAIN` reports when the multi-column filter leads to an exact scan. ([#104](https://github.com/jinwoo1125/ragsql/issues/104))
+
+### Vector index operations
+
+- With real 768-dimensional embeddings, the 500k and 1M fixtures reached Recall@10 of 0.9967. HNSW build time was 72.78 s and 172.01 s respectively. Experimental DuckDB VSS persistence is disabled in RAGSQL. All four indexed crash-recovery attempts aborted in the persistence fixture. ([#75](https://github.com/jinwoo1125/ragsql/issues/75))
+- Keep rebuilds manual. Mixed replacement and delete churn up to 20% held Recall@10 at 500k rows. The operating guide records how to measure drift and rebuild if latency or recall degrades. ([#86](https://github.com/jinwoo1125/ragsql/issues/86), [operating guide](docs/vector-index-operations.md))
 
 ## 0.11.0
 

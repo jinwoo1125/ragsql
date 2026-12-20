@@ -1,4 +1,4 @@
-# RAGSQL 언어 명세 (v0.1)
+# RAGSQL 언어 명세 (v1.0.0)
 
 > **목표**: RAG 파이프라인(문서 적재 → 하이브리드 검색 → 리랭킹 → LLM 답변 생성)을 표준 SQL 친화적인 선언형 쿼리로 표현하고, **규칙 기반 쿼리 옵티마이저**(시맨틱 캐싱, 메타데이터 프리필터 푸시다운, Adaptive Reranking)와 `EXPLAIN ANALYZE`로 더 빠르고 정확하게 실행·디버깅할 수 있는 로컬 쿼리 엔진.
 
@@ -270,8 +270,8 @@ DROP VECTOR INDEX ON <collection>;
   * **정확 검색**: 선택도가 더 낮거나 필터 HNSW에 여러 열이 필요한 경우 인덱스용 메모리 테이블을 `FLOAT`로 훑고, k번째 `FLOAT` 점수에서 `FLOAT` 오차 한계(`16·dim·2⁻²⁴`) 안에 드는 행(점수가 NaN인 행 포함)을 모두 `DOUBLE`로 다시 점수 매긴다(#72). 그래서 행, 점수, 동점 순서가 `DOUBLE` 정확 검색과 같다. `CostConfig.hnsw_float_exact_scan=False`면 `DOUBLE` 스캔을 쓴다. 여러 열을 읽는 것이 정확 검색의 이유이면 `EXPLAIN`에 `filter reads multiple columns`를 표시한다.
   * 과다 추출에서 필터를 통과한 후보가 k개보다 적으면 기본값 `hnsw_overfetch_fallback="exact"`에 따라 정확 검색을 실행한다(#69). `"filtered"`를 지정하면 지원되는 필터에서 필터 HNSW를 먼저 시도하고(#68, #104), 여전히 k개를 못 채우면 정확 검색을 사용한다. 임계값을 1보다 크게 주면 해당 경로의 초기 선택에서 제외된다.
 * **타입 필터 열(#70)**: 인덱스용 메모리 테이블은 만들 때 표본 2,000행에서 가장 많은 행에 있는 메타데이터 키를 최대 `CostConfig.hnsw_typed_filter_keys`(기본 16)개 골라, 각 키를 가장 흔한 JSON 타입(숫자, 문자열, 불리언)의 열로 함께 복사한다. 행의 값이 그 타입이 아니거나 없거나 null이면 열은 NULL이다. 인덱스용 테이블에 거는 필터는 값의 타입이 열과 같은 비교와 `LIKE`에서 JSON 대신 이 열을 읽으므로, 판정 결과는 JSON 술어와 같다. `IS NULL`과 다른 타입의 값은 JSON을 그대로 쓴다. 여러 메타데이터 키를 읽더라도 실제로 읽는 열이 `metadata` 하나면 필터 HNSW를 사용할 수 있다. 타입 필터 열은 메모리에만 있고 `.duckdb` 파일에는 쓰지 않는다.
-* `content`를 읽는 필터, postfilter, 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
-* 켜짐 여부는 컬렉션 레지스트리(파일)에 저장된다. 인덱스 자체는 메모리에만 있다. 파일에 쓰지 않는 것은 DuckDB의 HNSW 영속화가 실험 기능이기 때문이다. 파일을 다시 열면 그 컬렉션의 첫 검색 때 다시 만든다(5만 행 × 512차원 기준 약 1.4초).
+* 일반 테이블 세미조인, `content`를 읽는 필터, postfilter, 후보 수가 없는 검색(`LIMIT`도 `RERANK`도 없음), `KEYWORD MATCH`, `HYBRID MATCH`는 인덱스가 켜져 있어도 정확 검색이다. 질의 벡터가 0 벡터일 때도 정확 검색이다.
+* 켜짐 여부는 컬렉션 레지스트리(파일)에 저장된다. 인덱스 자체는 메모리에만 있다. 파일을 다시 열면 그 컬렉션의 첫 인덱스 검색 때 다시 만든다. 실험적 디스크 영속화는 크래시 복구 실험 4회가 모두 실패해 비활성화했다. 50만·100만 청크 실측과 재빌드 절차는 [운영 가이드](vector-index-operations.md)에 있다.
 * `INGEST`/`DELETE`는 커밋 뒤 인덱스에도 반영된다. `DROP COLLECTION`은 인덱스 설정도 지운다. `DROP VECTOR INDEX` 뒤에는 결과가 정확 검색과 같다.
 * 없는 컬렉션이면 "does not exist" 에러다. `vss` 확장을 불러올 수 없으면(오프라인 등) `CREATE`는 에러이고, 이미 켜진 파일은 정확 검색으로 동작한다.
 * 이미 켜져(꺼져) 있으면 아무것도 바꾸지 않고 `changed=False`를 반환한다. 두 문장 모두 해당 컬렉션의 시맨틱 캐시를 무효화한다.
@@ -441,3 +441,11 @@ literal: STRING | FLOAT | INT | BOOL
 * `ASK ... WITH CONTEXT (...)` 외의 일반 중첩 서브쿼리
 * `UPDATE` / 사용자 트랜잭션 (`DELETE FROM`은 3.6에서 지원)
 * 사용자 정의 함수(UDF)
+
+## 7. Python API와 선택 설치
+
+`Engine`은 SQL을 실행하고, `ingest_table`과 `ingest_dataframe`으로 표 형식 데이터를
+직접 적재할 수 있다. `AsyncEngine`은 같은 엔진의 작업을 스레드에서 직렬로 처리하고,
+컨텍스트 매니저가 연결을 닫는다. 대기를 취소해도 이미 실행 중인 작업은 끝날 때까지
+잠금을 유지한다. LangChain과 LlamaIndex 리트리버는 각 프레임워크를 추가 설치할 때
+사용할 수 있다. [Python과 프레임워크 예제](../README.ko.md#비동기-실행).
