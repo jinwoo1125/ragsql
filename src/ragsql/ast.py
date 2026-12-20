@@ -61,6 +61,23 @@ class LikePredicate:
 
 
 @dataclass(frozen=True)
+class JoinClause:
+    table: str
+    left: str
+    right: str
+
+
+@dataclass(frozen=True)
+class SemiJoinPredicate:
+    """Planner-generated positive membership check against a DuckDB table."""
+
+    table: str
+    column: str
+    key: str
+    conditions: tuple[ComparisonPredicate, ...]
+
+
+@dataclass(frozen=True)
 class RagPredicate:
     column: str
     kind: Literal["similar", "keyword", "hybrid"]
@@ -86,6 +103,7 @@ Predicate: TypeAlias = (
     | InPredicate
     | NullPredicate
     | LikePredicate
+    | SemiJoinPredicate
     | RagPredicate
     | BoolExpr
     | NotExpr
@@ -130,6 +148,8 @@ class SelectStatement:
     limit: int | None = None
     rerank: RerankClause | None = None
     expand_window: ScalarValue | None = None  # validated by the planner
+    other_collections: tuple[str, ...] = ()
+    join: JoinClause | None = None
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,8 @@ import operator
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -24,6 +25,7 @@ from ragsql.ast import (
     NotExpr,
     NullPredicate,
     Predicate,
+    SemiJoinPredicate,
 )
 from ragsql.backends.base import (
     ChunkRecord,
@@ -33,7 +35,7 @@ from ragsql.backends.base import (
     merge_windows,
     order_hits,
 )
-from ragsql.planner import DeletePlan, SelectPlan
+from ragsql.planner import DeletePlan, PlanError, SelectPlan
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
@@ -223,6 +225,9 @@ def _uses_hnsw(plan: SelectPlan) -> bool:
     it unchanged. Two filters keep the exact path: one that reads `content` (the text is not
     copied) and a postfilter, which must see every row before the limit.
     """
+    # A relational filter must run before scoring, and cannot be applied inside VSS.
+    if plan.join is not None:
+        return False
     if plan.search is None or plan.search.kind != "similar" or plan.candidate_limit is None:
         return False
     pred = plan.metadata_filter
@@ -697,6 +702,24 @@ def _json_path(col: str) -> str:
     return f"$.{col}"
 
 
+def _join_relation(join: SemiJoinPredicate) -> str:
+    # Fully qualify against the connected database; temporary tables must not shadow an ACL.
+    suffix = f'.main."{_validate_ident(join.table)}"'
+    return f"""query_table('"' || replace(current_database(), '"', '""') || '"{suffix}') AS j"""
+
+
+def _join_where(join: SemiJoinPredicate) -> tuple[str, list[Any]]:
+    clauses = []
+    params = []
+    for pred in join.conditions:
+        col = f'j."{_validate_ident(pred.column)}"'
+        if isinstance(pred.value, str):
+            col += ' COLLATE "binary"'
+        clauses.append(f"{col} {_check_op(pred.op)} ?")
+        params.append(pred.value)
+    return " AND ".join(clauses) if clauses else "TRUE", params
+
+
 def _compile_predicate(pred: Predicate, typed: TypedKeys | None = None) -> tuple[str, list[Any]]:
     """Compile a metadata filter to SQL whose truth matches `_matches_predicate_in_memory`.
 
@@ -709,6 +732,16 @@ def _compile_predicate(pred: Predicate, typed: TypedKeys | None = None) -> tuple
     the same as FALSE. NOT would turn NULL into NULL, not TRUE, so its operand is coalesced
     to FALSE first: every NOT is two-valued, exactly like Python's `not`.
     """
+    if isinstance(pred, SemiJoinPredicate):
+        column = _validate_ident(pred.column)
+        key = _validate_ident(pred.key)
+        where, params = _join_where(pred)
+        return (
+            f"""("{column}" COLLATE "binary" IN (SELECT j."{key}" COLLATE "binary" """
+            f"FROM {_join_relation(pred)} WHERE {where}))",
+            params,
+        )
+
     if isinstance(pred, NullPredicate):
         col = _validate_ident(pred.column)
         if col in _BUILTIN_COLUMNS:  # NOT NULL columns
@@ -1653,6 +1686,9 @@ class DuckDBBackend:
 
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
+        if plan.join is not None:
+            scan = self._exact_path(plan)
+            return f"pre-search semijoin + {scan or 'exact scan'}"
         route = self._hnsw_route(plan)
         if route is not None:
             _, path, sel, overfetch = route
@@ -1736,6 +1772,98 @@ class DuckDBBackend:
             and self._bm25_indexed(plan.collection)
         )
 
+    @contextmanager
+    def join_snapshot(self, plan: SelectPlan) -> Iterator[None]:
+        """Use one DuckDB snapshot for ACL checks, scoring and late projection."""
+        self._conn.begin()
+        try:
+            self._validate_join(plan)
+            yield
+        except BaseException:
+            self._conn.rollback()
+            raise
+        else:
+            self._conn.commit()
+
+    def _validate_join(self, plan: SelectPlan) -> None:
+        join = plan.join
+        assert join is not None
+        if join.table == _REGISTRY_TABLE or join.table.startswith(("col_", "bm25_")):
+            raise PlanError("JOIN requires a regular DuckDB table")
+        schema = dict(
+            self._conn.execute(
+                "SELECT column_name, data_type FROM duckdb_columns() "
+                "WHERE database_name = current_database() AND schema_name = 'main' "
+                "AND lower(table_name) = ? AND table_oid IN ("
+                "SELECT table_oid FROM duckdb_tables() "
+                "WHERE database_name = current_database() AND schema_name = 'main')",
+                [join.table],
+            ).fetchall()
+        )
+        schema = {name.lower(): type_name for name, type_name in schema.items()}
+        if not schema:
+            raise PlanError(f"JOIN table {join.table!r} does not exist in the main schema")
+        for col in (join.key, *plan.join_columns, *(p.column for p in join.conditions)):
+            if col not in schema:
+                raise PlanError(f"Unknown JOIN column {join.table}.{col}")
+        if schema[join.key] != "VARCHAR":
+            raise PlanError("The regular table's JOIN key must be VARCHAR")
+        for condition in join.conditions:
+            sql_type = schema[condition.column]
+            kind = _type_class(condition.value)
+            type_matches = (
+                (kind == "str" and sql_type == "VARCHAR")
+                or (kind == "bool" and sql_type == "BOOLEAN")
+                or (
+                    kind == "num"
+                    and sql_type.startswith(
+                        (
+                            "DECIMAL",
+                            "FLOAT",
+                            "DOUBLE",
+                            "INTEGER",
+                            "TINYINT",
+                            "SMALLINT",
+                            "BIGINT",
+                            "HUGEINT",
+                            "UINTEGER",
+                            "UTINYINT",
+                            "USMALLINT",
+                            "UBIGINT",
+                            "UHUGEINT",
+                        )
+                    )
+                )
+            )
+            if not type_matches:
+                raise PlanError(
+                    f"JOIN filter literal does not match {join.table}.{condition.column}"
+                )
+
+    def project_join(self, plan: SelectPlan, hits: Sequence[SearchHit]) -> list[SearchHit]:
+        """Fetch joined columns for the winning keys with the same right-hand predicates."""
+        join = plan.join
+        assert join is not None
+        keys = [hit_field(hit, join.column) for hit in hits]
+        if not keys:
+            return []
+        cols = ", ".join(f'j."{_validate_ident(col)}"' for col in plan.join_columns)
+        key = f"""j."{_validate_ident(join.key)}" COLLATE "binary" """
+        where, params = _join_where(join)
+        rows = self._conn.execute(
+            f"SELECT DISTINCT {key}, {cols} FROM {_join_relation(join)} "
+            f"WHERE {key} IN (SELECT unnest(?::VARCHAR[])) AND ({where})",
+            [keys, *params],
+        ).fetchall()
+        by_key: dict[str, dict[str, Any]] = {}
+        for value, *fields in rows:
+            if value in by_key:
+                raise PlanError(f"JOIN projection is ambiguous for a matching {join.key}")
+            by_key[value] = dict(
+                zip((f"{join.table}.{col}" for col in plan.join_columns), fields, strict=True)
+            )
+        return [replace(hit, joined=by_key[value]) for hit, value in zip(hits, keys, strict=True)]
+
     def query(
         self,
         plan: SelectPlan,
@@ -1748,6 +1876,8 @@ class DuckDBBackend:
         """
         if not self._collection_exists(plan.collection):
             raise KeyError(f"Collection '{plan.collection}' does not exist")
+        if plan.join is not None and plan.filter_mode != "prefilter":
+            raise PlanError("JOIN requires prefiltering")
 
         search = plan.search
         use_postings = self._uses_postings(plan)
