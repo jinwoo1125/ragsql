@@ -8,6 +8,7 @@ import json
 import math
 import operator
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -374,8 +375,9 @@ def _postings_rows(
 
 def _tokenize(text: str) -> list[str]:
     """Tokenize text with Hangul character bigrams to handle Korean particles/inflections."""
+    normalized = unicodedata.normalize("NFC", text).lower()
     tokens: list[str] = []
-    for word in _TOKEN_RE.findall(text.lower()):
+    for word in _TOKEN_RE.findall(normalized):
         tokens.append(word)
         if len(word) >= 3 and _HANGUL_RE.search(word):
             tokens.extend(word[i : i + 2] for i in range(len(word) - 1))

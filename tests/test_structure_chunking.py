@@ -206,3 +206,41 @@ def test_office_path_prefix_uses_heading_and_slide(tmp_path: Path) -> None:
         "deck.pptx": "[deck.pptx > slide 1]",
     }
     engine.close()
+
+
+def test_code_paths_handles_repeated_decorators() -> None:
+    src = (
+        "class Service:\n"
+        "    @property\n"
+        "    def first(self):\n"
+        f'        return "{"a" * 200}"\n\n'
+        "    @property\n"
+        "    def second(self):\n"
+        f'        return "{"b" * 200}"\n'
+    )
+    chunks = chunk_code(src, size=260, overlap=20, language="python")
+    paths = code_paths(src, chunks, "python")
+    assert paths == [(), ("Service", "first"), ("Service", "second")] or paths == [
+        ("Service",),
+        ("Service", "first"),
+        ("Service", "second"),
+    ]
+
+
+def test_markdown_nested_fences_preserve_sections_and_title() -> None:
+    from ragsql.chunker import markdown_sections, markdown_title
+
+    md = (
+        "````markdown\n"
+        "```python\n"
+        "# not a title\n"
+        "print(1)\n"
+        "```\n"
+        "````\n\n"
+        "# Real Title\n\n"
+        "Body text.\n"
+    )
+    assert markdown_title(md) == "Real Title"
+    sections = markdown_sections(md)
+    assert all("not a title" not in " > ".join(path) for path, _ in sections)
+    assert any(path == ("Real Title",) for path, _ in sections)

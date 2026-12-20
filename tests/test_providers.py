@@ -33,6 +33,25 @@ def test_chunk_text_validation() -> None:
         chunk_text("abc", size=10, overlap=10)
 
 
+def test_chunk_text_large_overlap_does_not_slide_by_one_char() -> None:
+    text = ("Hello world paragraph text. " * 20 + "\n\n") * 5
+    chunks = chunk_text(text, size=500, overlap=400)
+    # Normal stride is ~100 chars (~29 chunks), never 600+ 1-char slides.
+    assert 20 <= len(chunks) <= 45
+
+
+def test_hangul_nfd_matches_nfc_tokenization_and_embeddings() -> None:
+    import unicodedata
+
+    from ragsql.backends.duckdb import _tokenize
+
+    nfc = unicodedata.normalize("NFC", "연차 이월 규정")
+    nfd = unicodedata.normalize("NFD", "연차 이월 규정")
+    assert _tokenize(nfd) == _tokenize(nfc) == ["연차", "이월", "규정"]
+    embedder = MockEmbeddingProvider(dim=64)
+    assert embedder.embed([nfd]) == embedder.embed([nfc])
+
+
 def test_load_and_chunk_uses_relative_source(tmp_path: Path) -> None:
     docs = tmp_path / "docs"
     docs.mkdir()

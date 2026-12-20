@@ -412,3 +412,91 @@ def test_skip_reason_hides_the_local_path(tmp_path: Path) -> None:
     assert _skip_reason(PermissionError(13, "Permission denied", str(path)), path) == (
         "Permission denied"
     )
+
+
+def test_ingest_skips_ignored_venv_symlinks_and_dedups_in_root_symlinks(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.bin"
+    outside.write_text("outside", encoding="utf-8")
+    (root / "v2.md").write_text("hello world", encoding="utf-8")
+    (root / "venv" / "bin").mkdir(parents=True)
+    try:
+        (root / "venv" / "bin" / "python").symlink_to(outside)
+        (root / "latest.md").symlink_to(root / "v2.md")
+    except OSError:
+        pytest.skip("symlinks not supported on this platform")
+
+    engine = Engine(base_dir=root)
+    res = engine.execute("INGEST FROM '**/*' INTO kb")
+    assert res.files_loaded == 1  # type: ignore[union-attr]
+    assert res.files_ignored >= 1  # type: ignore[union-attr]
+    engine.close()
+
+
+def test_ingest_blocks_traversal_after_wildcard(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "secret.md").write_text("secret", encoding="utf-8")
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        load_documents("**/**/**/../../../secret.md", base_dir=root)
+
+
+def test_docx_outline_level_9_and_alternate_content_and_textbox(tmp_path: Path) -> None:
+    MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    doc = (
+        f"<w:document {W} {MC}><w:body>"
+        '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Real Heading</w:t></w:r></w:p>'
+        '<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Body text</w:t></w:r></w:p>'
+        "<w:p><w:r><w:t>Outer</w:t></w:r>"
+        "<mc:AlternateContent>"
+        "<mc:Choice><w:r><w:txbxContent><w:p><w:r><w:t>BoxText</w:t></w:r></w:p>"
+        "</w:txbxContent></w:r></mc:Choice>"
+        "<mc:Fallback><w:r><w:txbxContent><w:p><w:r><w:t>FallbackText</w:t></w:r></w:p>"
+        "</w:txbxContent></w:r></mc:Fallback>"
+        "</mc:AlternateContent></w:p>"
+        "</w:body></w:document>"
+    )
+    _zip(tmp_path / "edge.docx", {"word/document.xml": doc})
+    chunks = _chunks(tmp_path, "edge.docx")
+    assert len(chunks) == 1
+    assert dict(chunks[0].metadata) == {"heading": "Real Heading"}
+    assert chunks[0].content.count("BoxText") == 1
+    assert "FallbackText" not in chunks[0].content
+
+
+def test_office_streaming_limits_and_corrupt_zlib_raises_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zlib
+
+    from ragsql import office
+
+    # Duplicate slide references are deduplicated.
+    _pptx(
+        tmp_path / "dup.pptx",
+        {"slide1.xml": ["only once"]},
+        ["slide1.xml", "slide1.xml", "slide1.xml"],
+    )
+    dup_chunks = _chunks(tmp_path, "dup.pptx")
+    assert len(dup_chunks) == 1 and dup_chunks[0].content == "only once"
+
+    # Total text budget blocks amplification.
+    _xlsx(tmp_path / "big.xlsx")
+    monkeypatch.setattr(office, "_MAX_TEXT_CHARS", 2)
+    with pytest.raises(ValueError, match="extracted text exceeds"):
+        office.office_sections(tmp_path / "big.xlsx")
+
+    # Total byte budget blocks multi-part expansion.
+    monkeypatch.setattr(office, "_MAX_TEXT_CHARS", 16 * 1024 * 1024)
+    monkeypatch.setattr(office, "_MAX_TOTAL_BYTES", 50)
+    with pytest.raises(ValueError, match="archive expands beyond"):
+        office.office_sections(tmp_path / "big.xlsx")
+
+    # zlib.error during decompression is wrapped as ValueError.
+    def boom(*_a, **_kw):  # type: ignore[no-untyped-def]
+        raise zlib.error("corrupt deflate stream")
+
+    monkeypatch.setattr(office, "_xml", boom)
+    with pytest.raises(ValueError, match="Cannot read XLSX"):
+        office.office_sections(tmp_path / "big.xlsx")

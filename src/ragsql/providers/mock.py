@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import unicodedata
 from collections.abc import Sequence
 
 _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
@@ -13,7 +14,7 @@ _HANGUL_RE = re.compile(r"[가-힣]")
 
 def _extract_weighted_features(text: str) -> list[tuple[str, float]]:
     features: list[tuple[str, float]] = []
-    for word in _TOKEN_RE.findall(text.lower()):
+    for word in _TOKEN_RE.findall(unicodedata.normalize("NFC", text).lower()):
         features.append((word, 2.0))
         if len(word) >= 3 and _HANGUL_RE.search(word):
             for i in range(len(word) - 1):
