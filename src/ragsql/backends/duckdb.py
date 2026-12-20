@@ -101,9 +101,9 @@ class CostConfig:
     - At or above `hnsw_overfetch_min_selectivity`, over-fetch. An unfiltered index search
       returns about 2k / selectivity candidates, capped at `hnsw_overfetch_max_candidates`.
       The filter is applied while they are rescored.
-    - At or above `hnsw_filtered_min_selectivity`, filtered HNSW. The filter is evaluated
-      inside the index search (#61).
-    - Below both, exact search.
+    - At or above `hnsw_filtered_min_selectivity`, filtered HNSW if the filter reads at
+      most one shadow column. The filter is evaluated inside the index search (#61, #104).
+    - Otherwise, exact search.
 
     On 50k real embeddings, over-fetch was about 2x (1.9-2.6x) faster than filtered HNSW
     from 50% down to 5% selectivity. Its recall@10 was 0.990-0.996, against 0.992-1.000 for
@@ -112,11 +112,12 @@ class CostConfig:
 
     `hnsw_overfetch_fallback`: what an over-fetch that comes up short (fewer than k
     candidates pass the filter) reruns. "filtered" (the default since #68) reruns it with
-    filtered HNSW, which does not depend on where the filter's rows lie: on 50k real
+    filtered HNSW if the filter can use the index. This path does not depend on where the
+    filter's rows lie: on 50k real
     embeddings, a filter whose rows were all far from the query went from 20.3 to 15.7 ms,
     and random filters, which come up short in 2-6% of searches, got no slower. "exact"
-    reruns exact search, as before. Whatever the path, a search that is still short is
-    rerun exactly, so results are never short.
+    reruns exact search, as does a short over-fetch on a multi-column filter. Whatever the
+    path, a search that is still short is rerun exactly, so results are never short.
 
     `hnsw_float_exact_scan`: on an indexed collection, a filtered search that runs exactly
     (below `hnsw_filtered_min_selectivity`, or the rerun of a short index search) finds its
@@ -255,6 +256,10 @@ def _physical_filter_columns(pred: Predicate, typed: TypedKeys | None) -> set[st
         return _physical_filter_columns(_in_as_or(pred), typed) if pred.values else set()
     column = getattr(pred, "column", "")
     if column in _BUILTIN_COLUMNS:
+        if isinstance(pred, NullPredicate) or (
+            isinstance(pred, ComparisonPredicate) and _type_class(pred.value) != "str"
+        ):
+            return set()  # These predicates on NOT NULL VARCHAR columns compile to constants.
         return {column}
     if typed and column in typed:
         kind = typed[column][1]
@@ -280,10 +285,6 @@ def _ann_sql(
     where_sql = ""
     params: list[Any] = []
     if with_filter and plan.metadata_filter is not None:
-        if typed and len(_physical_filter_columns(plan.metadata_filter, typed)) > 1:
-            # DuckDB's filtered HNSW scan only takes a filter on a single column. The JSON
-            # predicates all read `metadata`; typed ones on two keys read two columns.
-            typed = None
         clause, params = _compile_predicate(plan.metadata_filter, typed)
         where_sql = f" WHERE CASE WHEN {clause} THEN TRUE ELSE FALSE END"
     sql = (
@@ -1502,6 +1503,13 @@ class DuckDBBackend:
             known[key] = row[0] / row[1] if row and row[1] else 0.0
         return known[key]
 
+    def _supports_filtered_hnsw(self, plan: SelectPlan) -> bool:
+        """DuckDB VSS cannot apply a predicate on multiple shadow columns in the index."""
+        assert plan.metadata_filter is not None
+        return (
+            len(_physical_filter_columns(plan.metadata_filter, self._typed(plan.collection))) <= 1
+        )
+
     def _hnsw_route(self, plan: SelectPlan) -> tuple[int, str, float | None, int | None] | None:
         """(dim, path, selectivity, over-fetch candidates) for an indexed search, else None.
 
@@ -1522,7 +1530,7 @@ class DuckDBBackend:
             cap = cfg.hnsw_overfetch_max_candidates
             m = max(k, min(math.ceil(_OVERFETCH_FACTOR * k / sel), cap) if sel > 0 else cap)
             return dim, "overfetch", sel, m
-        if sel >= cfg.hnsw_filtered_min_selectivity:
+        if sel >= cfg.hnsw_filtered_min_selectivity and self._supports_filtered_hnsw(plan):
             return dim, "filtered", sel, None
         return dim, "exact", sel, None
 
@@ -1581,11 +1589,11 @@ class DuckDBBackend:
             path == "overfetch"
             and len(ids) < k
             and self.cost_config.hnsw_overfetch_fallback == "filtered"
+            and self._supports_filtered_hnsw(plan)
         ):
             # Over-fetch came up short: the filter's rows lie away from the query, or the
             # sample overestimated them. Filtered HNSW does not depend on where they lie
             # (#68: far-cluster filters 20.3 -> 15.7 ms against an exact rerun).
-            path = "filtered"
             sql, filter_params = _ann_sql(plan, dim, typed=self._typed(plan.collection))
             ids = [
                 str(r[0])
@@ -1660,18 +1668,18 @@ class DuckDBBackend:
                 )
             if path == "filtered":
                 return f"hnsw filtered (approximate, selectivity~{sel:.3f}, rows={rows})"
-            if sel is not None and self._float_exact_applies(plan, route):
-                return (
-                    f"exact float32 scan + double rescore (selectivity~{sel:.3f} < "
-                    f"{self.cost_config.hnsw_filtered_min_selectivity:g}, rows={rows})"
-                )
             if sel is not None:
-                exact = self._exact_path(plan)
+                threshold = self.cost_config.hnsw_filtered_min_selectivity
                 reason = (
-                    f"exact (selectivity~{sel:.3f} < "
-                    f"{self.cost_config.hnsw_filtered_min_selectivity:g})"
+                    f"selectivity~{sel:.3f} < {threshold:g}"
+                    if sel < threshold
+                    else f"filter reads multiple columns, selectivity~{sel:.3f}"
                 )
-                return f"{reason}, {exact}" if exact else reason
+                if self._float_exact_applies(plan, route):
+                    return f"exact float32 scan + double rescore ({reason}, rows={rows})"
+                exact = self._exact_path(plan)
+                description = f"exact ({reason})"
+                return f"{description}, {exact}" if exact else description
         return self._exact_path(plan)
 
     def _float_exact_applies(
