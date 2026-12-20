@@ -609,6 +609,54 @@ Cost and the `multi_chunk` bucket (answers that span 2–3 chunks):
 
 > **Result**: without context the models answer almost nothing (0.02–0.05), because the facts are in a private synthetic corpus. Retrieving 3 chunks matches handing over the whole category (B, 17x more text) within noise, and is faster. `EXPAND WINDOW 1` is what recovers `multi_chunk` answers (+0.33 to +0.40 for every model above) and is the best retrieval condition for three of the four. `KEYWORD MATCH` alone is the weakest (it finds none of the `paraphrase` questions for llama3.2:3b) and `D2`/`D3` are indistinguishable. Whether a model says "not in the documents" depends more on the model family than on its size, and the refusal check is a keyword heuristic over only 8 questions. With 28 questions and one run, differences of about 0.05 are noise. Results for all ten local models are in #55.
 
+### 2e. Fusion with Real Embeddings and a Cross-Encoder
+
+Ollama embeddings, default weighted fusion (0.7 vector / 0.3 BM25), RRF with `rrf_k = 60`, and a BGE v2 M3 cross-encoder on the top 20 candidates. Scores are MRR@5. The reranked columns always run the cross-encoder.
+
+| Query set | Embedder | Vector | BM25 | Weighted | RRF | Weighted + rerank | RRF + rerank |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hard negatives (28) | embeddinggemma | 0.91 | 0.69 | 0.84 | 0.85 | 0.91 | 0.91 |
+| Korean (103) | embeddinggemma | 0.69 | 0.88 | 0.87 | 0.81 | 0.96 | 0.93 |
+| Docs (31) | embeddinggemma | 0.68 | 0.67 | 0.79 | 0.76 | 0.87 | 0.87 |
+| Hard negatives (28) | nomic-embed-text | 0.53 | 0.69 | 0.70 | 0.63 | 0.82 | 0.82 |
+| Korean (103) | nomic-embed-text | 0.12 | 0.88 | 0.86 | 0.44 | 0.97 | 0.92 |
+| Docs (31) | nomic-embed-text | 0.46 | 0.67 | 0.72 | 0.54 | 0.82 | 0.73 |
+
+Weighted fusion remains the default. RRF helped on the embeddinggemma hard set, but lost ground on Korean and docs, especially when the vector retriever was weak. The benchmark used raw input for nomic-embed-text, matching the current provider. On four of six weighted-fusion runs, the adaptive 15% margin lost 0.04–0.07 Recall@1 against always reranking. At 50k chunks, the HNSW/BM25 top-50 union covered 99.5–100% of the exact top 10, but fusing over the union achieved 0.793–0.858 Recall@10 and candidate fetch was slower than exact hybrid with filters. [Full results and method (#74)](https://github.com/jinwoo1125/ragsql/issues/74#issuecomment-7880041929).
+
+### 2f. Semantic Cache Calibration
+
+40 paraphrase pairs and 40 hard-negative pairs (20 numeric/code and 20 semantic). The 0.95 columns show false-positive rates before the token guard. All observed hard-negative similarities stayed below 0.99 across the four embedders. Both thresholds yielded zero paraphrase hits in this set.
+
+| Embedder | Numeric/code FP at 0.95 | Semantic FP at 0.95 | Hard-negative FP at 0.99 |
+| :--- | ---: | ---: | ---: |
+| embeddinggemma | 5% | 0% | 0% |
+| nomic-embed-text (raw input) | 5% | 35% | 0% |
+| mxbai-embed-large | 5% | 15% | 0% |
+| bge-m3 | 0% | 5% | 0% |
+
+The new default is 0.99 with the numeric/code guard, which also applies when you override the threshold. [Full results and method (#77)](https://github.com/jinwoo1125/ragsql/issues/77#issuecomment-7880042203).
+
+### 2g. Structure-Aware Chunking and Korean BM25
+
+Hybrid search with `embeddinggemma-300m`. Docs are the v0.10.0 READMEs and SQL spec (31 queries). The synthetic Korean handbook has shared headings across policies (100 queries).
+
+| Corpus | Chunk options | Recall@1 | Recall@3 | MRR@5 |
+| :--- | :--- | ---: | ---: | ---: |
+| Docs | default size | 0.68 | 0.90 | 0.79 |
+| Docs | Markdown + title | 0.90 | 0.97 | 0.92 |
+| Korean handbook | default size | 0.70 | 0.80 | 0.76 |
+| Korean handbook | size + title | 0.86 | 1.00 | 0.93 |
+
+On the handbook's context queries, heading splits without a prefix scored 0.00 Recall@1. Structure-aware chunking stays opt-in. These measurements cover retrieval. [Full results and method (#80)](https://github.com/jinwoo1125/ragsql/issues/80#issuecomment-7877261751).
+
+On 103 Korean queries over 445 chunks, the Hangul-bigram tokenizer (T0) remains the default. The bigram-only variant saved 17% of postings and gained 0.02 keyword MRR@5, within measurement noise, with no hybrid gain. [Full results and method (#73)](https://github.com/jinwoo1125/ragsql/issues/73#issuecomment-7877341099).
+
+| Tokenizer | Keyword R@3 | Keyword MRR@5 | Hybrid R@3 | Hybrid MRR@5 | Postings |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| T0 (default) | 0.97 | 0.88 | 0.95 | 0.87 | 23,819 |
+| T2 (Hangul bigrams only) | 0.98 | 0.90 | 0.95 | 0.87 | 19,754 |
+
 ### 3. Scale Benchmark (1k / 10k / 50k chunks)
 
 ```bash
