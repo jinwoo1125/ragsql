@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import unicodedata
 from collections.abc import Sequence
@@ -436,6 +437,32 @@ def _serve_ui(engine: Engine, args: argparse.Namespace, out: TextIO, err: TextIO
     return 0
 
 
+def _format_mcp_config(args: argparse.Namespace, *, client: str) -> str:
+    extra = "ragsql[mcp,local]" if args.provider == "local" else "ragsql[mcp]"
+    db_path = (
+        str((Path.cwd() / "ragsql.duckdb").resolve())
+        if args.db == ":memory:"
+        else str(Path(args.db).resolve())
+    )
+    cmd_args = ["--from", extra, "ragsql", "mcp"]
+    if args.watch is not None:
+        cmd_args.extend(["--watch", str(args.watch.resolve())])
+        if args.collection != "files":
+            cmd_args.extend(["--collection", args.collection])
+    cmd_args.extend(["--db", db_path])
+    if args.provider != "mock":
+        cmd_args.extend(["--provider", args.provider])
+    if args.embed_model:
+        cmd_args.extend(["--embed-model", args.embed_model])
+    if args.read_only:
+        cmd_args.append("--read-only")
+    if args.allow_outside_root:
+        cmd_args.append("--allow-outside-root")
+    if client == "claude-code":
+        return "claude mcp add ragsql -- uvx " + " ".join(shlex.quote(a) for a in cmd_args)
+    return json.dumps({"mcpServers": {"ragsql": {"command": "uvx", "args": cmd_args}}}, indent=2)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -451,8 +478,9 @@ def main(
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=["mcp", "demo", "ui"],
+        choices=["mcp", "mcp-config", "demo", "ui"],
         help="'mcp' runs a local stdio MCP server for AI agents (requires the 'mcp' extra); "
+        "'mcp-config' prints a ready-to-paste MCP client configuration; "
         "'demo' runs a short tour on a sample corpus (local embeddings if installed); "
         "'ui' opens a local web page to run, compare and EXPLAIN queries.",
     )
@@ -525,6 +553,13 @@ def main(
         help="With 'mcp': block INGEST, DELETE, DROP and vector index changes in execute().",
     )
     parser.add_argument(
+        "--client",
+        choices=["json", "claude-code"],
+        default=None,
+        help="With 'mcp-config': output format ('json' for Cursor/Claude Desktop or "
+        "'claude-code' for the CLI one-liner; default: json).",
+    )
+    parser.add_argument(
         "--no-browser", action="store_true", help="With 'ui': do not open a browser."
     )
     parser.add_argument(
@@ -548,19 +583,23 @@ def main(
     )
     args = parser.parse_args(argv)
     provider_given = args.provider is not None
-    args.provider = args.provider or "mock"
-    if args.mode in ("demo", "ui") and (args.command is not None or args.file is not None):
+    args.provider = args.provider or ("local" if args.mode == "mcp-config" else "mock")
+    if args.mode in ("demo", "ui", "mcp-config") and (
+        args.command is not None or args.file is not None
+    ):
         parser.error(f"{args.mode} takes no -c/--command or -f/--file")
     if args.mode != "ui" and (args.allow_writes or args.no_browser or args.demo):
         parser.error("--allow-writes, --no-browser and --demo need the 'ui' mode")
-    if args.read_only and args.mode != "mcp":
-        parser.error("--read-only needs the 'mcp' mode")
+    if args.read_only and args.mode not in ("mcp", "mcp-config"):
+        parser.error("--read-only needs the 'mcp' mode (or 'mcp-config')")
+    if args.client is not None and args.mode != "mcp-config":
+        parser.error("--client needs the 'mcp-config' mode")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     if args.watch is not None:
-        if args.mode != "mcp":
-            parser.error("--watch needs the 'mcp' mode: ragsql mcp --watch DIR")
-        if not args.watch.is_dir():
+        if args.mode not in ("mcp", "mcp-config"):
+            parser.error("--watch needs the 'mcp' mode (or 'mcp-config'): ragsql mcp --watch DIR")
+        if args.mode == "mcp" and not args.watch.is_dir():
             parser.error(f"--watch: {args.watch} is not a directory")
         if args.poll_interval <= 0:
             parser.error("--poll-interval must be > 0")
@@ -574,6 +613,10 @@ def main(
     in_stream = inp or sys.stdin
     out_stream = out or sys.stdout
     err_stream = err or sys.stderr
+
+    if args.mode == "mcp-config":
+        out_stream.write(_format_mcp_config(args, client=args.client or "json") + "\n")
+        return 0
 
     try:
         providers = _build_providers(

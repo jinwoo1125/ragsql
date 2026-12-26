@@ -10,7 +10,17 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_LOCAL_MODEL = "google/embeddinggemma-300m"
+LOCAL_MODEL_PRESETS: dict[str, str] = {
+    "default": DEFAULT_LOCAL_MODEL,
+    "fast": "minishlab/potion-multilingual-128M",
+    "en-small": "BAAI/bge-small-en-v1.5",
+}
 _EXTRA_HINT = "local embeddings need the 'local' extra: pip install \"ragsql[local]\""
+
+
+def resolve_local_model(name: str) -> str:
+    """Resolve a short preset name ('fast', 'en-small', 'default') to its model id."""
+    return LOCAL_MODEL_PRESETS.get(name, name)
 
 
 def default_model_cache() -> Path:
@@ -58,14 +68,16 @@ class LocalEmbeddingProvider:
             raise RuntimeError(_EXTRA_HINT)
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
-        self.default_model = default_model
-        self.record_model = default_model
+        resolved = resolve_local_model(default_model)
+        self.default_model = resolved
+        self.record_model = resolved
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_model_cache()
         self.batch_size = batch_size
         self._models: dict[str, Any] = {}  # ONNX session start-up is slow: load once per name
         self._lock = threading.Lock()
 
     def _load(self, name: str) -> Any:
+        name = resolve_local_model(name)
         with self._lock:
             model = self._models.get(name)
             if model is not None:

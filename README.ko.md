@@ -5,9 +5,42 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **RAG 전용 SQL 질의 언어와 규칙 기반 쿼리 옵티마이저 엔진**: 별도 데이터베이스 서버 없이 로컬에서 하이브리드 검색(Vector + BM25), 적응형 리랭킹, 출처 인용이 포함된 LLM 답변 생성, `EXPLAIN ANALYZE` 프로파일링을 실행합니다.
+> **RAG 접착 코드를 그만 짜세요.** 별도 DB 서버 없이 내장 DuckDB 위에서 로컬 폴더·PDF·오피스 문서·CSV를 선언형 SQL로 검색합니다 — 하이브리드 검색(Vector + BM25), 리랭킹, 출처 인용, `EXPLAIN ANALYZE`, 로컬 MCP 서버까지 한 번에.
 
 ![RAGSQL 데모](assets/demo.gif)
+
+---
+
+## Claude · Cursor 3분 연동 (MCP)
+
+로컬 폴더(노트, 문서, 코드)를 색인하고 Claude Code, Claude Desktop, Cursor, Antigravity에 stdio MCP 서버로 바로 연결할 수 있습니다.
+
+```bash
+# Cursor / Claude Desktop용 JSON 설정 출력 (~128 MB 다국어 'fast' 프리셋 사용):
+uvx --from "ragsql[mcp,local]" ragsql mcp-config --watch ./notes --embed-model fast
+
+# Claude Code에 바로 등록:
+claude mcp add ragsql -- uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --provider local --embed-model fast
+```
+
+터미널에서 1분 만에 직접 체험해 보려면:
+
+```bash
+pip install "ragsql[local]"
+ragsql demo --provider local --embed-model fast   # ~128 MB 다국어 경량 모델 (기본값은 ~1.2 GB)
+```
+
+---
+
+## 기존 도구와 무엇이 다른가?
+
+| | RAGSQL | 벡터 DB (Chroma / Qdrant) | RAG 프레임워크 (LlamaIndex / LangChain) |
+| :--- | :--- | :--- | :--- |
+| **설치/운영** | 내장 DuckDB (`:memory:` 또는 단일 파일), 서버 불필요 | 내장 또는 별도 서버/컨테이너 | Python 코드 + 외부 벡터 스토어 |
+| **질의 · 디버깅** | 선언형 SQL + `EXPLAIN ANALYZE` + 로컬 UI (`ragsql ui`) | SDK/REST 호출, 플래너 가시성 제한적 | 명령형 접착 코드, 별도 트레이싱 필요 |
+| **하이브리드 · 필터 · Top-N** | `HYBRID MATCH` (Weighted/RRF), `NOT SIMILAR TO`, `PER col TOP n`, `EXPAND WINDOW` | 엔진마다 다름, 후처리 직접 구현 필요 | 리트리버·리랭커·필터를 직접 조합해야 함 |
+| **폴더 동기화** | 내장 `INGEST ... SYNC` (변경 청크만 재임베딩 + `.gitignore`) | 청킹·변경 감지 직접 구현 | 별도 로더 + 인제스트 파이프라인 |
+| **MCP · 웹 UI** | `ragsql mcp --watch DIR`, `ragsql mcp-config`, `ragsql ui` 기본 포함 | 별도 연동 필요 | 별도 패키지/서버 필요 |
 
 ---
 

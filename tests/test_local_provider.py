@@ -183,3 +183,15 @@ def test_concurrent_load_initializes_model_once(fake_fastembed: Any, tmp_path: P
         assert len(fake_fastembed.loads) == 1
     finally:
         fake_fastembed.__init__ = orig_init
+
+
+def test_local_model_presets_resolve_to_full_ids(fake_fastembed: Any, tmp_path: Path) -> None:
+    provider = LocalEmbeddingProvider(default_model="fast", cache_dir=tmp_path)
+    assert provider.default_model == "minishlab/potion-multilingual-128M"
+    assert provider.record_model == "minishlab/potion-multilingual-128M"
+    provider.embed(["hello"])
+    provider.embed(["world"], model="en-small")
+    assert [name for name, _ in fake_fastembed.loads] == [
+        "minishlab/potion-multilingual-128M",
+        "BAAI/bge-small-en-v1.5",
+    ]

@@ -5,9 +5,42 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/jinwoo1125/ragsql/blob/main/LICENSE)
 
-> **A RAG-native SQL query language and rule-based query optimizer engine**: run local hybrid retrieval (Vector + BM25), adaptive reranking, LLM answer generation with citations, and `EXPLAIN ANALYZE` profiling without managing a separate database server.
+> **Stop writing RAG glue code.** Query local folders, PDFs, Office docs, and CSVs with declarative SQL on embedded DuckDB — hybrid search (Vector + BM25), reranking, citations, `EXPLAIN ANALYZE`, and a local MCP server, with zero database server setup.
 
 ![RAGSQL Demo](https://raw.githubusercontent.com/jinwoo1125/ragsql/main/assets/demo.gif)
+
+---
+
+## 3-Minute Setup for Claude / Cursor (MCP)
+
+Index a local folder (notes, docs, code) and expose it to Claude Code, Claude Desktop, Cursor, or Antigravity as a local stdio MCP server:
+
+```bash
+# Print ready-to-paste JSON for Cursor / Claude Desktop (uses the ~128 MB multilingual 'fast' preset):
+uvx --from "ragsql[mcp,local]" ragsql mcp-config --watch ./notes --embed-model fast
+
+# Or register directly in Claude Code:
+claude mcp add ragsql -- uvx --from "ragsql[mcp,local]" ragsql mcp --watch ./notes --db ./notes.duckdb --provider local --embed-model fast
+```
+
+Or try the 1-minute interactive tour in your terminal:
+
+```bash
+pip install "ragsql[local]"
+ragsql demo --provider local --embed-model fast   # ~128 MB multilingual model (default is ~1.2 GB)
+```
+
+---
+
+## How RAGSQL Compares
+
+| | RAGSQL | Vector DBs (Chroma / Qdrant) | RAG Frameworks (LlamaIndex / LangChain) |
+| :--- | :--- | :--- | :--- |
+| **Setup** | Embedded DuckDB (`:memory:` or 1 file), zero server | Embedded or separate server/container | Python app code + external vector store |
+| **Query & Debugging** | Declarative SQL + `EXPLAIN ANALYZE` + local UI (`ragsql ui`) | SDK/REST calls, limited query planner visibility | Imperative glue code, external tracing needed |
+| **Hybrid + Filters + Top-N** | `HYBRID MATCH` (Weighted/RRF), `NOT SIMILAR TO`, `PER col TOP n`, `EXPAND WINDOW` | Varies by engine; often requires custom post-processing | Must wire retrievers, rerankers, and filters manually |
+| **Folder Sync** | Built-in `INGEST ... SYNC` (incremental re-embed + `.gitignore`) | Manual chunking and diffing | Separate loader + ingestion pipeline |
+| **Built-in MCP & UI** | `ragsql mcp --watch DIR`, `ragsql mcp-config`, `ragsql ui` | Separate integrations | Separate packages / servers |
 
 ---
 

@@ -188,3 +188,68 @@ def test_table_pads_using_cjk_display_width() -> None:
     table = _format_table(["name", "value"], [["한글", "1"], ["a", "2"]])
     assert "| 한글 | 1     |" in table
     assert "| a    | 2     |" in table
+
+
+def test_cli_mcp_config_json_and_claude_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    out = io.StringIO()
+    assert main(["mcp-config"], out=out) == 0
+    payload = json.loads(out.getvalue())
+    args = payload["mcpServers"]["ragsql"]["args"]
+    assert payload["mcpServers"]["ragsql"]["command"] == "uvx"
+    assert "--from" in args and "ragsql[mcp,local]" in args
+    assert "--provider" in args and "local" in args
+    assert any(a.endswith("ragsql.duckdb") for a in args)
+
+    watch_dir = tmp_path / "notes"
+    db_file = tmp_path / "notes.duckdb"
+    out2 = io.StringIO()
+    assert (
+        main(
+            [
+                "mcp-config",
+                "--watch",
+                str(watch_dir),
+                "--db",
+                str(db_file),
+                "--embed-model",
+                "fast",
+                "--read-only",
+            ],
+            out=out2,
+        )
+        == 0
+    )
+    args2 = json.loads(out2.getvalue())["mcpServers"]["ragsql"]["args"]
+    assert str(watch_dir.resolve()) in args2
+    assert str(db_file.resolve()) in args2
+    assert "fast" in args2
+    assert "--read-only" in args2
+
+    out3 = io.StringIO()
+    assert (
+        main(
+            [
+                "mcp-config",
+                "--client",
+                "claude-code",
+                "--watch",
+                str(watch_dir),
+                "--embed-model",
+                "fast",
+            ],
+            out=out3,
+        )
+        == 0
+    )
+    line = out3.getvalue().strip()
+    assert line.startswith("claude mcp add ragsql -- uvx ")
+    assert "--embed-model fast" in line
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--client", "claude-code", "-c", "SHOW COLLECTIONS;"])
+    assert exc.value.code == 2
+    assert "--client needs the 'mcp-config' mode" in capsys.readouterr().err

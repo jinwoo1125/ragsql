@@ -1,7 +1,12 @@
 """AI Providers for RAGSQL (embeddings, rerankers, LLMs)."""
 
 from ragsql.providers.base import EmbeddingProvider, LLMProvider, RerankerProvider
-from ragsql.providers.local import DEFAULT_LOCAL_MODEL, LocalEmbeddingProvider
+from ragsql.providers.local import (
+    DEFAULT_LOCAL_MODEL,
+    LOCAL_MODEL_PRESETS,
+    LocalEmbeddingProvider,
+    resolve_local_model,
+)
 from ragsql.providers.mock import (
     MockEmbeddingProvider,
     MockLLMProvider,
@@ -18,6 +23,7 @@ __all__ = [
     "EmbeddingProvider",
     "HTTPRerankerProvider",
     "LLMProvider",
+    "LOCAL_MODEL_PRESETS",
     "LocalEmbeddingProvider",
     "MockEmbeddingProvider",
     "MockLLMProvider",
@@ -25,4 +31,5 @@ __all__ = [
     "OpenAICompatEmbeddingProvider",
     "OpenAICompatLLMProvider",
     "RerankerProvider",
+    "resolve_local_model",
 ]
