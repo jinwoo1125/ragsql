@@ -80,6 +80,35 @@ def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
     return sorted(present, key=key, reverse=reverse) + missing
 
 
+def _group_key(value: Any) -> tuple[str, Any]:
+    """Typed partition key matching DuckDB's per-group SQL partitioning."""
+    if value is None:
+        return ("null", None)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int | float):
+        return ("num", float(value))
+    return ("str", str(value))
+
+
+def apply_per_group(
+    hits: Sequence[SearchHit], column: str, top_n: int, limit: int | None = None
+) -> list[SearchHit]:
+    """Keep at most `top_n` hits per distinct value of `column`, preserving rank order."""
+    counts: dict[tuple[str, Any], int] = {}
+    out: list[SearchHit] = []
+    for hit in hits:
+        key = _group_key(hit_field(hit, column))
+        seen = counts.get(key, 0)
+        if seen >= top_n:
+            continue
+        counts[key] = seen + 1
+        out.append(hit)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
 # One chunk near a seed hit: (doc_id, position in the document, chunk_id, content).
 WindowChunk = tuple[str, int, str, str]
 

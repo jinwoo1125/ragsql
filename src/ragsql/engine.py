@@ -22,7 +22,7 @@ from ragsql.ast import (
     ScoreExpr,
 )
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
-from ragsql.backends.base import order_hits
+from ragsql.backends.base import apply_per_group, order_hits
 from ragsql.chunker import is_in_root_document, load_report, matched_sync_sources
 from ragsql.globmatch import relative_pattern, source_matches
 from ragsql.parser import parse
@@ -1137,8 +1137,17 @@ class Engine:
                 else:
                     hits.setdefault(key, hit)
                     scores[key] = scores.get(key, 0.0) + 1 / (DEFAULT_RRF_K + rank)
-        order = sorted(scores, key=scores.__getitem__, reverse=True)[: plan.candidate_limit]
-        merged = [replace(hits[key], score=scores[key]) for key in order]
+        order = sorted(scores, key=scores.__getitem__, reverse=True)
+        if plan.per_group is not None:
+            merged = [replace(hits[key], score=scores[key]) for key in order]
+            merged = apply_per_group(
+                merged, plan.per_group.column, plan.per_group.top_n, plan.candidate_limit
+            )
+        else:
+            merged = [
+                replace(hits[key], score=scores[key])
+                for key in order[: plan.candidate_limit]
+            ]
         if trace is not None:
             trace.append(
                 ExplainStep(
@@ -1477,11 +1486,18 @@ def _collection_plans(plan: SelectPlan) -> tuple[SelectPlan, ...]:
     if not plan.other_collections:
         return (plan,)
     assert plan.search is not None
-    depth = plan.candidate_limit
+    depth = None if plan.per_group is not None else plan.candidate_limit
     if depth is not None and plan.search.kind != "similar":
         depth = max(4 * depth, 20)
     return tuple(
-        replace(plan, collection=name, other_collections=(), candidate_limit=depth, order_by=None)
+        replace(
+            plan,
+            collection=name,
+            other_collections=(),
+            candidate_limit=depth,
+            order_by=None,
+            per_group=None,
+        )
         for name in (plan.collection, *plan.other_collections)
     )
 
@@ -1503,6 +1519,8 @@ def _retrieval_detail(plan: SelectPlan) -> str:
     )
     if plan.exclusion is not None:
         detail += f", semantic exclusion margin > {plan.exclusion.delta}"
+    if plan.per_group is not None:
+        detail += f", per_group={plan.per_group.column} top {plan.per_group.top_n}"
     return detail
 
 
@@ -1584,6 +1602,7 @@ def _select_cache_scope(plan: SelectPlan) -> str:
             plan.order_by,
             plan.projections,
             plan.expand_window,
+            plan.per_group,
         )
     )
 

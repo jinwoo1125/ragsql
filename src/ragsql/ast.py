@@ -125,6 +125,12 @@ class RerankClause:
     model: str | None = None
 
 
+@dataclass(frozen=True)
+class PerGroupClause:
+    column: str
+    top_n: ScalarValue
+
+
 # --- Statements ---
 
 
@@ -145,6 +151,7 @@ class SelectStatement:
     collection: str
     where: Predicate | None = None
     order_by: OrderBy | None = None
+    per_group: PerGroupClause | None = None
     limit: int | None = None
     rerank: RerankClause | None = None
     expand_window: ScalarValue | None = None  # validated by the planner

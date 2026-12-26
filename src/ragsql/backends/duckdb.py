@@ -31,6 +31,7 @@ from ragsql.backends.base import (
     ChunkRecord,
     CollectionInfo,
     SearchHit,
+    apply_per_group,
     hit_field,
     merge_windows,
     order_hits,
@@ -226,7 +227,7 @@ def _uses_hnsw(plan: SelectPlan) -> bool:
     copied) and a postfilter, which must see every row before the limit.
     """
     # A relational filter must run before scoring, and cannot be applied inside VSS.
-    if plan.join is not None:
+    if plan.join is not None or plan.per_group is not None:
         return False
     if plan.search is None or plan.search.kind != "similar" or plan.candidate_limit is None:
         return False
@@ -369,7 +370,7 @@ def _exclusion_sql(plan: SelectPlan, id_count: int | None = None) -> tuple[str, 
     if id_count is not None:
         filters.append(_rescore_id_filter(id_count))
     where = " WHERE " + " AND ".join(filters) if filters else ""
-    limit = " LIMIT ?" if plan.candidate_limit is not None else ""
+    limit = " LIMIT ?" if (plan.candidate_limit is not None and plan.per_group is None) else ""
     sql = (
         f"WITH scores AS (SELECT rowid AS _rid, {_FULL_COLUMNS}, "
         "list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _p, "
@@ -922,6 +923,32 @@ def _pushes_down_topk(plan: SelectPlan) -> bool:
         and plan.search.kind == "similar"
         and plan.candidate_limit is not None
         and plan.filter_mode != "postfilter"
+        and plan.per_group is None
+    )
+
+
+def _pushes_down_per_group(plan: SelectPlan) -> bool:
+    """SIMILAR TO with PER ... TOP and no postfilter: DuckDB runs exact ROW_NUMBER() window."""
+    return (
+        plan.search is not None
+        and plan.search.kind == "similar"
+        and plan.per_group is not None
+        and plan.filter_mode != "postfilter"
+    )
+
+
+def _group_key_sql(col: str) -> str:
+    """SQL partition expression matching `base._group_key`."""
+    name = _validate_ident(col)
+    if name in _BUILTIN_COLUMNS:
+        return f'"{name}" COLLATE "binary"'
+    path = _json_path(name)
+    jt = f"json_type(metadata, '{path}')"
+    return (
+        f"CASE WHEN {jt} IS NULL OR {jt} = 'NULL' THEN NULL "
+        f"WHEN {jt} = 'VARCHAR' THEN 's:' || json_extract_string(metadata, '{path}') "
+        f"WHEN {jt} = 'BOOLEAN' THEN 'b:' || json_extract_string(metadata, '{path}') "
+        f"ELSE 'n:' || CAST(CAST(json_extract(metadata, '{path}') AS DOUBLE) AS VARCHAR) END"
     )
 
 
@@ -937,6 +964,7 @@ def _late_materializes(plan: SelectPlan, use_postings: bool) -> bool:
         and plan.search.kind in ("keyword", "hybrid")
         and plan.filter_mode != "postfilter"
         and plan.candidate_limit is not None
+        and plan.per_group is None
         and use_postings
     )
 
@@ -963,6 +991,30 @@ def _build_select_sql(
     if plan.metadata_filter is not None and plan.filter_mode != "postfilter":
         clause, params = _compile_predicate(plan.metadata_filter)
         where_sql = f" WHERE {clause}"
+    if _pushes_down_per_group(plan):
+        assert plan.per_group is not None
+        group_expr = _group_key_sql(plan.per_group.column)
+        limit_sql = " LIMIT ?" if plan.candidate_limit is not None else ""
+        sql = (
+            "SELECT chunk_id, doc_id, source, content, metadata, vec_score FROM ("
+            "SELECT _rid, chunk_id, doc_id, source, content, metadata, vec_score, "
+            f"ROW_NUMBER() OVER (PARTITION BY {group_expr} "
+            "ORDER BY vec_score DESC, _rid ASC) AS _rn "
+            "FROM ("
+            "SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
+            "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
+            "FROM ("
+            "SELECT rowid, chunk_id, doc_id, source, content, metadata, "
+            "list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec "
+            f"FROM {table}{where_sql}"
+            ")"
+            ")"
+            f") WHERE _rn <= ? ORDER BY vec_score DESC, _rid ASC{limit_sql}"
+        )
+        out_params = [*params, plan.per_group.top_n]
+        if plan.candidate_limit is not None:
+            out_params.append(plan.candidate_limit)
+        return sql, out_params
     if not single_scan and _pushes_down_topk(plan):
         sql = (
             "SELECT chunk_id, doc_id, source, content, metadata, "
@@ -1790,12 +1842,17 @@ class DuckDBBackend:
         if ids is not None:
             args.append(ids)
         args.append(plan.exclusion.delta)
-        if plan.candidate_limit is not None:
+        if plan.candidate_limit is not None and plan.per_group is None:
             args.append(plan.candidate_limit)
-        return [
+        hits = [
             replace(self._row_to_hit(r, score=r[5]), exclusion_scores=(r[5], r[6]))
             for r in self._conn.execute(sql, args).fetchall()
         ]
+        if plan.per_group is not None:
+            return apply_per_group(
+                hits, plan.per_group.column, plan.per_group.top_n, plan.candidate_limit
+            )
+        return hits
 
     def explain_delete_sql(self, plan: DeletePlan) -> str:
         return ";\n".join(sql for sql, _ in _build_delete_sql(plan))
@@ -1824,6 +1881,11 @@ class DuckDBBackend:
 
     def explain_path(self, plan: SelectPlan) -> str | None:
         """Which physical path a search takes and why (#59); None when there is no choice."""
+        if plan.per_group is not None:
+            prefix = "pre-search semijoin + " if plan.join is not None else ""
+            if plan.exclusion is not None:
+                return prefix + "DOUBLE exact scan + margin + per-group window"
+            return prefix + "exact window (per-group top-N)"
         if plan.exclusion is not None:
             if self._hnsw_ready(plan) is not None:
                 m = self._exclusion_candidates(plan)
@@ -2066,6 +2128,8 @@ class DuckDBBackend:
         if not single_scan and _pushes_down_topk(plan):
             # Already the top `candidate_limit` rows, score-descending, NaN/NULL as 0.0.
             return [self._row_to_hit(r, score=float(r[5])) for r in rows]
+        if _pushes_down_per_group(plan):
+            return [self._row_to_hit(r, score=float(r[5])) for r in rows]
         if not single_scan and _late_materializes(plan, use_postings):
             return self._query_late(plan, rows)
 
@@ -2124,13 +2188,17 @@ class DuckDBBackend:
         # Pick the candidates by score *before* building hits: heapq.nlargest is documented
         # to equal sorted(..., reverse=True)[:k], so ties keep scan order as before.
         k = plan.candidate_limit
-        if k is None or k >= len(rows):
+        if plan.per_group is not None or k is None or k >= len(rows):
             order = sorted(range(len(rows)), key=scores.__getitem__, reverse=True)
         else:
             order = heapq.nlargest(k, range(len(rows)), key=scores.__getitem__)
         if filtered_hits is not None:
-            return [replace(filtered_hits[i], score=scores[i]) for i in order]
-        return [self._row_to_hit(rows[i], score=scores[i]) for i in order]
+            hits = [replace(filtered_hits[i], score=scores[i]) for i in order]
+        else:
+            hits = [self._row_to_hit(rows[i], score=scores[i]) for i in order]
+        if plan.per_group is not None:
+            return apply_per_group(hits, plan.per_group.column, plan.per_group.top_n, k)
+        return hits
 
     def _fetch_by_chunk_ids(
         self, collection: str, columns: str, chunk_ids: Sequence[str]

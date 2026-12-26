@@ -310,6 +310,7 @@ CREATE VECTOR INDEX ON kb;
 | :--- | :--- | :--- |
 | 메타데이터 필터 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN (...)`, `IS [NOT] NULL`, `[NOT] LIKE`, `AND` / `OR` / `NOT`, `( )` | 키가 없으면 `IS NULL`을 뺀 모든 필터가 거짓입니다. `LIKE`는 대소문자를 구분하고 문자열 값에만 적용됩니다: `%`는 0개 이상의 문자, `_`는 한 문자, `\`는 이스케이프. `NOT (k = 'x')`는 `k`가 없는 청크도 포함하지만 `k != 'x'`는 포함하지 않습니다. |
 | 검색 | `SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH '<q>' (vector_weight = 0.7, bm25_weight = 0.3, fusion = 'weighted' \| 'rrf', rrf_k = 60)` | `SELECT`마다 긍정 검색 연산자는 하나이며 필터와 `AND`로 결합합니다. `SIMILAR TO`에는 `NOT SIMILAR TO` 하나를 붙일 수 있습니다. `fusion = 'rrf'`(Reciprocal Rank Fusion)는 min-max 정규화한 점수 대신 순위를 써서 점수 스케일의 영향을 받지 않습니다. |
+| 그룹별 상위 N개 | `PER <column> TOP <n>` | `<column>`(기본 컬럼 또는 메타데이터 키) 값마다 점수가 가장 높은 최대 `n`개 청크만 남깁니다. `LIMIT`과 함께 쓰면 전체 개수를 제한하며, 정확한 윈도우 결과를 위해 항상 HNSW를 우회합니다. |
 | 인접 청크 | `EXPAND WINDOW <n>` | `RERANK` 뒤에 각 결과의 본문을 같은 문서 안 앞뒤 `n`개 청크까지 넓힙니다. 범위가 겹치거나 맞닿은 결과는 하나로 합쳐지고, 가장 높은 순위와 점수를 유지합니다. |
 | 청크 삭제 | `DELETE FROM <collection> [WHERE <필터>]` | `WHERE`가 없으면 모든 청크를 지우고 컬렉션은 남깁니다. 청크와 BM25 색인을 한 트랜잭션에서 지웁니다. |
 | 벡터 인덱스 | `CREATE VECTOR INDEX ON <collection>`, `DROP VECTOR INDEX ON <collection>` | 직접 켤 때만 쓰는 HNSW 인덱스(DuckDB `vss`)입니다. 후보 수가 정해진 `SIMILAR TO`(`LIMIT`, 또는 `LIMIT` 없이 `RERANK`만 있을 때 옵티마이저가 정하는 후보 20개)에 쓰며, 메타데이터 필터가 있어도 됩니다. 근사 검색이라 돌려주는 행의 점수와 순서는 정확 검색과 같지만, 정확한 상위 행 중 몇 개를 놓칠 수 있습니다. 다른 검색은 그대로 정확합니다. 설정은 파일에 저장되고, 인덱스는 메모리에만 있어 파일을 다시 열면 첫 검색 때 새로 만듭니다. [벡터 인덱스](#벡터-인덱스-create-vector-index) 참고. |

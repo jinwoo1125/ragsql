@@ -24,6 +24,7 @@ from ragsql.ast import (
     NotExpr,
     NullPredicate,
     OrderBy,
+    PerGroupClause,
     Predicate,
     Projection,
     ProjExpr,
@@ -292,6 +293,9 @@ class _AstTransformer(Transformer[Token, Any]):
         direction = items[1] if len(items) == 2 else "ASC"
         return ("order", OrderBy(expr=items[0], direction=direction))
 
+    def per_group_clause(self, items: list[Any]) -> tuple[str, PerGroupClause]:
+        return ("per_group", PerGroupClause(column=str(items[0]), top_n=items[1]))
+
     def limit_clause(self, items: list[Token]) -> tuple[str, int]:
         return ("limit", int(str(items[0])))
 
@@ -323,6 +327,7 @@ class _AstTransformer(Transformer[Token, Any]):
         collection, *other_collections = items[1]
         where: Predicate | None = None
         order_by: OrderBy | None = None
+        per_group: PerGroupClause | None = None
         limit: int | None = None
         rerank: RerankClause | None = None
         expand_window: ScalarValue | None = None
@@ -333,6 +338,8 @@ class _AstTransformer(Transformer[Token, Any]):
                 where = value
             elif tag == "order":
                 order_by = value
+            elif tag == "per_group":
+                per_group = value
             elif tag == "limit":
                 limit = value
             elif tag == "rerank":
@@ -347,6 +354,7 @@ class _AstTransformer(Transformer[Token, Any]):
             collection=collection,
             where=where,
             order_by=order_by,
+            per_group=per_group,
             limit=limit,
             rerank=rerank,
             expand_window=expand_window,

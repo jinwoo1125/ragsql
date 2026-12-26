@@ -104,6 +104,7 @@ FROM <collection> [, <collection> ...]
 [JOIN <table> ON <collection>.<key> = <table>.<key>]
 [WHERE <predicate>]
 [ORDER BY <expr> [ASC | DESC]]
+[PER <column> TOP <int>]
 [LIMIT <int>]
 [RERANK [BY '<model>'] TOP <int>]
 [EXPAND WINDOW <int>];
@@ -170,7 +171,12 @@ LIMIT 10;
 * 배제어를 쓰는 `SELECT`와 이를 컨텍스트로 쓰는 `ASK`는 시맨틱 캐시를 우회한다. `EXPLAIN ANALYZE`는 실제 폴백 경로를 표시하며, `debug=True`는 긍정·배제 점수와 상대 마진을 제공한다.
 
 #### 실행 순서
-`WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(top_k * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
+`WHERE (메타데이터 필터 + 검색)` → `PER <column> TOP <n>` (그룹별 상위 `n`개 추출) → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(top_k * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
+
+#### `PER <column> TOP <n>` — 그룹별 상위 N개 검색
+* `WHERE`에 RAG 검색 술어(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`)가 있을 때, `<column>` 값(기본 컬럼 `source`·`doc_id`·`chunk_id`·`content` 또는 메타데이터 키)별로 점수가 가장 높은 최대 `n`개(1 이상의 정수) 청크만 남긴다. 누락되거나 `null`인 값은 하나의 `NULL` 그룹으로 묶인다.
+* `LIMIT`이 없으면 각 그룹에서 최대 `n`개씩 모두 반환하고(Full Partition), `LIMIT`과 함께 쓰면 전체 결과를 `LIMIT`개로 제한한다(Cap).
+* 정확한 윈도우 시맨틱을 보장하기 위해 HNSW 근사 인덱스를 우회하고 정확 검색(`ROW_NUMBER() OVER (PARTITION BY ...)`)을 사용한다. `metadata` 자체는 파티션 컬럼으로 쓸 수 없다.
 
 * 적응형 리랭킹은 mock 리랭커에서 기본으로 켜진다. 실제 리랭커에서 적응형 생략을 쓰려면 `Engine(adaptive_rerank=True)` 또는 `--adaptive-rerank`를 지정한다. 옵티마이저를 끄면 적응형 규칙이 적용되지 않는다.
 * 검색 술어(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`)가 없는 단순 메타데이터/스캔 `SELECT`는 정렬할 점수가 없으므로, 표준 SQL과 동일하게 `ORDER BY`를 적용한 뒤 `LIMIT`을 적용한다.

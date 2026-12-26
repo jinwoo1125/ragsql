@@ -79,6 +79,12 @@ class SemanticExclusion:
 
 
 @dataclass(frozen=True)
+class PerGroupPlan:
+    column: str
+    top_n: int
+
+
+@dataclass(frozen=True)
 class SelectPlan:
     collection: str
     projections: tuple[Projection, ...]
@@ -102,6 +108,7 @@ class SelectPlan:
     join: SemiJoinPredicate | None = None
     join_columns: tuple[str, ...] = ()
     exclusion: SemanticExclusion | None = None
+    per_group: PerGroupPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -289,6 +296,21 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
     if expand_window is not None and (type(expand_window) is not int or expand_window < 1):
         raise PlanError(f"EXPAND WINDOW must be a positive integer, got {expand_window!r}")
 
+    per_group: PerGroupPlan | None = None
+    if stmt.per_group is not None:
+        if search is None:
+            raise PlanError(
+                "PER ... TOP requires a RAG search predicate "
+                "(SIMILAR TO, KEYWORD MATCH, or HYBRID MATCH) in WHERE"
+            )
+        if stmt.per_group.column == "metadata":
+            raise PlanError("PER ... TOP cannot partition by 'metadata'")
+        if type(stmt.per_group.top_n) is not int or stmt.per_group.top_n < 1:
+            raise PlanError(
+                f"PER ... TOP must be a positive integer, got {stmt.per_group.top_n!r}"
+            )
+        per_group = PerGroupPlan(column=stmt.per_group.column, top_n=stmt.per_group.top_n)
+
     if exclusion is not None and expand_window is not None:
         raise PlanError("NOT SIMILAR TO cannot be combined with EXPAND WINDOW")
 
@@ -335,6 +357,9 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
 
     if exclusion is not None:
         rules.append("semantic_exclusion")
+
+    if per_group is not None:
+        rules.append("per_group_window")
 
     # JOIN tables can change outside the engine, and cache entries are owned by one collection.
     # A cached positive neighborhood need not preserve an exclusion's strict margin.
@@ -383,6 +408,7 @@ def _plan_select(stmt: SelectStatement, optimize: bool, enable_adaptive_rerank: 
         join=join,
         join_columns=join_columns,
         exclusion=exclusion,
+        per_group=per_group,
     )
 
 

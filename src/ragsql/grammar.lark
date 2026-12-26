@@ -28,7 +28,7 @@ metadata_clause: "WITH"i "METADATA"i "(" kv_list ")"
 ingest_options: "WITH"i "(" kv_list ")"
 sync_flag: "SYNC"i
 
-select_stmt: "SELECT"i projection_list "FROM"i collection_list join_clause? where_clause? order_clause? limit_clause? rerank_clause? expand_clause?
+select_stmt: "SELECT"i projection_list "FROM"i collection_list join_clause? where_clause? order_clause? per_group_clause? limit_clause? rerank_clause? expand_clause?
 collection_list: IDENT ("," IDENT)*
 join_clause: "JOIN"i IDENT "ON"i qualified_column COMP_OP qualified_column
 qualified_column: IDENT "." IDENT
@@ -76,6 +76,8 @@ literal_list: literal ("," literal)*
 order_clause: "ORDER"i "BY"i proj_expr order_dir?
 order_dir: "ASC"i -> asc_dir
          | "DESC"i -> desc_dir
+
+per_group_clause: "PER"i IDENT "TOP"i literal
 
 limit_clause: "LIMIT"i INT
 
